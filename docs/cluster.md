@@ -7,8 +7,9 @@ network. In the app: **Simulation > Solveur > Autres ordinateurs…**; on the co
 ## How it works
 
 * The computer that starts the run (the *master*, Linux or WSL2) keeps the case.
-  `case.solver.cores` stays the number of cores used **here**; each active computer
-  adds its own (`Host.slots`). `decomposeParDict` gets the total.
+  `runner.resolve_cores(case)` (auto or `case.solver.cores`) stays the number of
+  processes **here**; each active computer adds its own (`Host.slots`).
+  `cluster.ClusterPlan` (a `runner.ParallelPlan`) decomposes into the total.
 * No shared folder: the run uses OpenFOAM's distributed mode (`-roots`). Before each
   solver phase the master copies `system/`, `constant/` (without the mesh) and the
   `processorN` directories of the ranks a node runs to
@@ -18,7 +19,8 @@ network. In the app: **Simulation > Solveur > Autres ordinateurs…**; on the co
 * The solver starts with `mpirun --hostfile .cluster/hostfile --map-by slot` and a
   generated SSH config (`~/.cache/airconstruct/cluster/ssh_config`: port, user,
   key `~/.ssh/airconstruct_ed25519`, `BatchMode`). Each rank sources its node's
-  OpenFOAM bashrc. Stop / write-now still work: mpirun forwards SIGUSR1 to every rank.
+  OpenFOAM bashrc. Stopping a phase still works: the master rank, which runs here,
+  reads the stop file (and mpirun forwards signals to every rank).
 * At the end (converged, out of iterations or stopped) the nodes' processor directories
   come back, `reconstructPar` runs on the master, then the nodes' copies are deleted.
 * Settings are per computer (not in the project): `%APPDATA%\AirConstruct\cluster.json`

@@ -302,7 +302,12 @@ class ClusterSolver(FakeSolver):
 
     def run(self, argv, cwd, on_line=None):
         self.commands.append(list(argv))
-        return super().run(argv, cwd, on_line)
+        code = super().run(argv, cwd, on_line)
+        if "chtMultiRegionSimpleFoam" in argv:  # the iteration the solver wrote
+            out = Path(cwd) / "processor0" / str(self.it)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "T").write_text("T")
+        return code
 
 
 def test_run_case_spreads_the_solver_over_the_cluster(tmp_path):

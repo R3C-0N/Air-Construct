@@ -63,6 +63,39 @@ class Backend:
     def stop(self) -> None:
         """Terminate the running command (fallback when write_now is ignored)."""
 
+    def touch(self, cwd: Path, name: str) -> None:
+        """Create the empty file ``name`` in the directory where the running command
+        runs (``cwd`` of ``run``): how a parallel solver is asked to stop, see
+        write_stop_request."""
+        (Path(cwd) / name).touch()
+
+    def cpu_count(self) -> int:
+        """Physical CPU cores of the machine that runs OpenFOAM (used for
+        ``Solver.cores = 0``, automatic)."""
+        return max(1, os.cpu_count() or 1)
+
+
+# Prints `lscpu -p=Core,Socket` (one line per logical CPU), then "nproc=<n>".
+CPU_SCRIPT = "lscpu -p=Core,Socket 2>/dev/null; echo nproc=$(nproc 2>/dev/null)"
+
+
+def parse_cpu_info(text: str) -> int:
+    """Physical cores from the output of CPU_SCRIPT: distinct (core, socket) pairs,
+    else the number of logical CPUs, else 1."""
+    pairs, logical = set(), 0
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("nproc="):
+            try:
+                logical = int(line[6:])
+            except ValueError:
+                pass
+        elif line and not line.startswith("#") and "," in line:
+            pairs.add(line)
+    if pairs and (not logical or len(pairs) <= logical):
+        return len(pairs)
+    return max(1, logical)
+
 
 def find_bashrc() -> str | None:
     env = os.environ.get("AIRCONSTRUCT_FOAM_BASHRC")
@@ -115,6 +148,19 @@ class LocalBackend(Backend):
         if p and p.poll() is None:
             p.send_signal(signal.SIGUSR1)
 
+    def cpu_count(self) -> int:
+        if not hasattr(self, "_cpus"):
+            try:
+                out = subprocess.run(["sh", "-c", CPU_SCRIPT], capture_output=True, text=True,
+                                     timeout=10, check=False).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            n = parse_cpu_info(out)
+            if hasattr(os, "sched_getaffinity"):  # a container or taskset may allow fewer
+                n = min(n, len(os.sched_getaffinity(0)))
+            self._cpus = max(1, n)
+        return self._cpus
+
     def available(self) -> tuple[bool, str]:
         if not self.bashrc and not shutil.which("blockMesh"):
             return False, "OpenFOAM not found (install openfoam.com, or set AIRCONSTRUCT_FOAM_BASHRC)"
@@ -142,6 +188,9 @@ def detect_backend() -> Backend:
 
 END_TIME_MARGIN = 1_000_000  # see run_phase
 WRITE_NOW_GRACE = 50  # iterations to wait for write_now before stop()
+# seconds without any solver output after a write-now request before stop(): a parallel
+# solver that deadlocked (processes stopping at different iterations) prints nothing
+WRITE_NOW_TIMEOUT_S = 120.0
 
 _RES = re.compile(r"Solving for (\w+), Initial residual = ([0-9.eE+-]+)")
 _TIME = re.compile(r"^Time = (\d+)")
@@ -238,6 +287,93 @@ class ResidualParser:
         self._flush()
 
 
+# --------------------------------------------------------------------------- parallel
+
+STOP_REQUEST = "stopRequest"  # system/stopRequest, included in the controlDict functions
+
+
+def write_stop_request(case_dir: Path, stop_file: str | None) -> None:
+    """Write system/stopRequest: an ``abort`` function object that makes the solver
+    write its state and stop at the end of the iteration where ``stop_file`` appears in
+    the case directory (empty file: nothing). A signal (write_now) reaches every
+    process of a parallel run at a slightly different iteration, and some OpenFOAM
+    versions then deadlock with one process gone; the file is checked by the master
+    process and the decision shared, so all of them stop at the same iteration."""
+    path = Path(case_dir) / "system" / STOP_REQUEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "// Stop request of the Air-Construct runner (runner.write_stop_request)\n"
+    if stop_file:
+        body += ("airconstructStop\n{\n    type    abort;\n"
+                 '    libs    ("libutilityFunctionObjects.so");\n'
+                 f'    file    "$FOAM_CASE/{stop_file}";\n    action  writeNow;\n}}\n')
+    path.write_text(body)
+
+
+#: automatic core count: no more processes than one per this many cells (below it the
+#: exchanges between processes cost more than the split saves)
+MIN_CELLS_PER_CORE = 15_000
+
+
+def resolve_cores(case: Case, backend: Backend | None = None, n_cells: int | None = None) -> int:
+    """Number of solver processes for ``case``: ``case.solver.cores`` when set, else
+    (0, automatic) the physical cores of the backend's machine, fewer for a small mesh."""
+    if case.solver.cores > 0:
+        return case.solver.cores
+    if n_cells is None:
+        from .mesh import plan_mesh
+
+        n_cells = plan_mesh(case).n_cells
+    available = (backend or detect_backend()).cpu_count()
+    return max(1, min(available, n_cells // MIN_CELLS_PER_CORE))
+
+
+@dataclass
+class ParallelPlan:
+    """How the solver runs on ``cores`` processes: the commands that split the case
+    (decomposePar, every region), run the solver (mpirun) and gather the latest
+    iteration back (reconstructPar). ``launcher`` is the MPI launcher and its options;
+    a run spread over several machines replaces it (e.g. adding a hostfile)."""
+
+    cores: int = 1
+    launcher: list[str] = field(default_factory=lambda: ["mpirun", "--oversubscribe"])
+
+    @property
+    def parallel(self) -> bool:
+        return self.cores > 1
+
+    def decompose(self, latest_time: bool = False) -> list[str]:
+        return ["decomposePar", "-allRegions", "-force"] + (["-latestTime"] if latest_time else [])
+
+    def solve(self, app: str) -> list[str]:
+        if not self.parallel:
+            return [app]
+        return [*self.launcher, "-np", str(self.cores), app, "-parallel"]
+
+    def reconstruct(self) -> list[str]:
+        return ["reconstructPar", "-allRegions", "-latestTime"]
+
+
+def _time_dirs(base: Path) -> list[float]:
+    out = []
+    if base.is_dir():
+        for d in base.iterdir():
+            try:
+                v = float(d.name)
+            except ValueError:
+                continue
+            if d.is_dir() and any(d.iterdir()):
+                out.append(v)
+    return out
+
+
+def decomposed_state(case_dir: Path) -> tuple[int, float, float]:
+    """(processor directories, latest time in processor0, latest reconstructed time)."""
+    case_dir = Path(case_dir)
+    n = sum(1 for d in case_dir.glob("processor*") if d.is_dir() and d.name[9:].isdigit())
+    return n, max(_time_dirs(case_dir / "processor0"), default=0.0), \
+        max(_time_dirs(case_dir), default=0.0)
+
+
 def run_case(
     case: Case,
     work_dir: Path,
@@ -249,6 +385,7 @@ def run_case(
     monitors: bool = True,
     resume: bool = False,
     case_dir: Path | None = None,
+    parallel: ParallelPlan | None = None,
     cluster=None,
 ) -> RunResult:
     """Full pipeline in work_dir/<case.name>. Returns when the solver ends.
@@ -274,9 +411,15 @@ def run_case(
     settings may differ from the case it was started with. The state of the run
     (running, stopped, converged...) is kept in <case_dir>/run.json, see read_state.
 
+    The solver runs on resolve_cores(case) processes (ParallelPlan; ``parallel``
+    overrides it): every region is split with decomposePar and the latest iteration is
+    gathered back with reconstructPar when the solver ends, also after a stop or a
+    failure, so the results can always be read and resumed.
+
     cluster (cluster.ClusterConfig) spreads the solver over other computers of the
-    network: case.solver.cores stays the number of cores of this computer, each active
-    host adds its own (see cluster.py).
+    network: resolve_cores(case) processes here, plus the cores of every active host
+    (cluster.ClusterPlan: the case is copied to them before each solver launch and their
+    processor directories come back before reconstructPar).
     """
     from .foam.monitors import write_monitors
     from .foam.writer import SOLVER_APP, write_case_setup, write_initial_fields
@@ -366,16 +509,18 @@ def run_case(
         return code == 0
 
     stopped = False
-    local_cores = max(1, case.solver.cores)
-    if cluster is not None and not cluster.active():
-        cluster = None
-    setup = case
-    if cluster is not None:
-        setup = case.model_copy(deep=True)
-        setup.solver.cores = cluster.total_slots(local_cores)
-        log(f"--- cluster: {local_cores} cores here + "
+    if parallel is None and cluster is not None and cluster.active():
+        from .cluster import ClusterPlan
+
+        plan = ClusterPlan.of(cluster, resolve_cores(case, backend))
+        log(f"--- cluster: {plan.local_cores} cores here + "
             + ", ".join(f"{h.slots} on {h.name}" for h in cluster.active_hosts()))
-    write_case_setup(setup, case_dir)
+    else:
+        plan = parallel or ParallelPlan(resolve_cores(case, backend))
+    nodes = getattr(plan, "sync", None) is not None  # other computers take part
+    if plan.parallel:
+        log(f"--- parallel run on {plan.cores} cores")
+    write_case_setup(case, case_dir, cores=plan.cores)
     write_monitors(case, case_dir, monitors)
     if resume:
         log(f"--- resuming from iteration {start_it}")
@@ -391,17 +536,18 @@ def run_case(
         for d in check_case(case) + check_mesh(case, case_dir):
             log(f"--- {d.severity}: {d.message}")
 
-    cores = max(1, setup.solver.cores)
-    if cores > 1:
-        decompose = ["decomposePar", "-allRegions", "-force"] + (["-latestTime"] if resume else [])
-        if not step(decompose, "decomposePar"):
+    n_proc, proc_latest, root_latest = decomposed_state(case_dir) if resume else (0, 0.0, 0.0)
+    if n_proc and proc_latest > root_latest and not (plan.parallel and n_proc == plan.cores):
+        # a parallel run that ended without gathering its latest iteration (crash, window
+        # closed), resumed on another number of cores: gather it first
+        if not step(ParallelPlan(n_proc).reconstruct(), "reconstructPar"):
             return result(False)
-        if cluster is not None:
-            solve = cluster.solve_argv(local_cores, [SOLVER_APP, "-parallel"])
-        else:
-            solve = ["mpirun", "--oversubscribe", "-np", str(cores), SOLVER_APP, "-parallel"]
-    else:
-        solve = [SOLVER_APP]
+        root_latest = proc_latest
+    decomposed = n_proc == plan.cores and proc_latest >= root_latest and proc_latest > 0
+    if plan.parallel and not decomposed and not step(plan.decompose(latest_time=resume),
+                                                     "decomposePar"):
+        return result(False)
+    solve = plan.solve(SOLVER_APP)
     # SIGUSR1 (10) = write the current state and stop; how phases are ended cleanly
     solve += ["-opt-switch", "stopAtWriteNowSignal=10"]
 
@@ -409,15 +555,6 @@ def run_case(
     fv_air = case_dir / "system" / case.fluid_region / "fvSolution"
     budget = case.solver.iterations
     monitor_state = {"on": monitors}
-    synced = {"full": False}
-
-    def solve_step(watch: Callable[[str], None]) -> bool:
-        if cluster is not None:  # the nodes need this phase's system/ (and the case once)
-            if not step(cluster.sync_argv(local_cores, full=not synced["full"]),
-                        "cluster", mode="a"):
-                return False
-            synced["full"] = True
-        return step(solve, SOLVER_APP, watch, mode="a")
 
     def set_phase(frozen: bool, end: int) -> None:
         txt = control.read_text()
@@ -426,6 +563,56 @@ def run_case(
         control.write_text(txt)
         fv = fv_air.read_text()
         fv_air.write_text(re.sub(r"frozenFlow\s+\w+;", f"frozenFlow      {'true' if frozen else 'false'};", fv))
+
+    launches = {"n": 0}
+
+    def request_write_now() -> None:
+        if plan.parallel and monitor_state["on"]:
+            backend.touch(case_dir, launches["stop_file"])
+        else:
+            backend.write_now()
+
+    watchdog: dict = {"last": 0.0, "done": None}
+
+    def arm_watchdog() -> None:
+        """Stop the solver if it prints nothing for WRITE_NOW_TIMEOUT_S from now on
+        (called after a write-now request, then on every line)."""
+        import threading
+
+        watchdog["last"] = time.time()
+        if watchdog["done"] is not None:
+            return
+        done = watchdog["done"] = threading.Event()
+
+        def loop() -> None:
+            while not done.wait(min(5.0, WRITE_NOW_TIMEOUT_S / 4)):
+                if time.time() - watchdog["last"] > WRITE_NOW_TIMEOUT_S:
+                    log(f"--- no solver output for {WRITE_NOW_TIMEOUT_S:.0f} s after the "
+                        "write-now request, stopping it")
+                    backend.stop()
+                    return
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def launch(watch: Callable[[str], None]) -> bool:
+        launches["n"] += 1
+        # a new file name for every launch (also across resumes): a request left by an
+        # earlier one, here or in the WSL copy of the case, cannot stop this one
+        for old in case_dir.glob("airconstructStop*"):
+            old.unlink(missing_ok=True)
+        launches["stop_file"] = f"airconstructStop{int(time.time())}_{launches['n']}"
+        write_stop_request(case_dir, launches["stop_file"] if plan.parallel and
+                           monitor_state["on"] else None)
+        if nodes:  # the nodes need this launch's system/ (and the whole case once)
+            if not step(plan.sync(full=not launches.get("synced")), "cluster", mode="a"):
+                return False
+            launches["synced"] = True
+        try:
+            return step(solve, SOLVER_APP, watch, mode="a")
+        finally:
+            if watchdog["done"] is not None:
+                watchdog["done"].set()
+                watchdog["done"] = None
 
     def run_phase(name: str, frozen: bool, max_its: int, done: Callable[[], bool]) -> bool:
         """Run the solver until done() (checked after each iteration) or max_its."""
@@ -449,11 +636,13 @@ def run_case(
             nonlocal stopped
             parser.feed(line)
             monitor.feed(line)
+            if requested["v"]:
+                arm_watchdog()
             if not line.startswith("ExecutionTime"):
                 return
             if requested["v"]:
                 if parser.iteration >= requested["at"] + WRITE_NOW_GRACE:
-                    log("--- solver ignored the write-now signal, stopping it")
+                    log("--- solver ignored the write-now request, stopping it")
                     backend.stop()
                 return
             user_stop = bool(should_stop and should_stop())
@@ -461,10 +650,11 @@ def run_case(
                 stopped = stopped or user_stop
                 requested["v"] = True
                 requested["at"] = parser.iteration
-                backend.write_now()
+                request_write_now()
+                arm_watchdog()
 
         n_errors = len(errors)
-        ok = solve_step(watch)
+        ok = launch(watch)
         if not ok and parser.iteration == start and monitor_state["on"]:
             # some OpenFOAM builds cannot run function objects at all (e.g. the Debian
             # v1912 package fails in functionObjectList::read): retry without them
@@ -472,39 +662,48 @@ def run_case(
             del errors[n_errors:]
             log("--- the solver failed to start with the live monitors, retrying without them")
             write_monitors(case, case_dir, False)
-            ok = solve_step(watch)
+            ok = launch(watch)
         parser.close()
         monitor.flush()
         return ok
 
-    converged = False
-    if not run_phase("flow", False, budget, parser.flow_converged):
-        return result(False)
-    for _ in range(3):
-        if stopped or parser.iteration >= budget:
-            break
-        if not run_phase("energy", True, budget, parser.temperatures_stable):
+    def solve_phases() -> tuple[bool, bool]:
+        """(solver ok, converged)"""
+        if not run_phase("flow", False, budget, parser.flow_converged):
+            return False, False
+        for _ in range(3):
+            if stopped or parser.iteration >= budget:
+                break
+            if not run_phase("energy", True, budget, parser.temperatures_stable):
+                return False, False
+            if stopped or parser.iteration >= budget:
+                break
+            before = parser.max_temperatures()
+            if not run_phase("check", False, 200, lambda: False):
+                return False, False
+            if stopped:  # a check cut short says nothing about convergence
+                break
+            after = parser.max_temperatures()
+            drift = max(abs(after[r] - before.get(r, after[r])) for r in after)
+            log(f"--- buoyancy check: max temperature change {drift:.3f} K")
+            rise = max(after.values()) - min(t[0] for t in parser.temps.values())
+            if drift < max(0.2, 0.01 * rise):  # buoyancy moved temperatures by < 1 % of the rise
+                return True, parser.flow_converged()
+        return True, False
+
+    ok, converged = solve_phases()
+    if nodes and launches.get("synced") and not step(plan.gather(), "cluster", mode="a"):
+        ok = False  # the nodes' part of the latest iteration is missing
+    if plan.parallel:
+        n_proc, proc_latest, root_latest = decomposed_state(case_dir)
+        # gather the latest iteration even after a failure: what was computed stays
+        # readable (results, recovery) and the run can resume on any number of cores
+        if n_proc and proc_latest > root_latest and not step(plan.reconstruct(), "reconstructPar"):
             return result(False)
-        if stopped or parser.iteration >= budget:
-            break
-        before = parser.max_temperatures()
-        if not run_phase("check", False, 200, lambda: False):
-            return result(False)
-        if stopped:  # a check cut short says nothing about convergence
-            break
-        after = parser.max_temperatures()
-        drift = max(abs(after[r] - before.get(r, after[r])) for r in after)
-        log(f"--- buoyancy check: max temperature change {drift:.3f} K")
-        rise = max(after.values()) - min(t[0] for t in parser.temps.values())
-        if drift < max(0.2, 0.01 * rise):  # buoyancy moved temperatures by < 1 % of the rise
-            converged = parser.flow_converged()
-            break
-    if cluster is not None and not step(cluster.gather_argv(local_cores), "cluster", mode="a"):
+    if nodes and ok:
+        step(plan.clean(), "cluster", mode="a")
+    if not ok:
         return result(False)
-    if cores > 1 and not step(["reconstructPar", "-allRegions", "-latestTime"], "reconstructPar"):
-        return result(False)
-    if cluster is not None:
-        step(cluster.clean_argv(local_cores), "cluster", mode="a")
     if converged:
         log(f"Converged after {parser.iteration} iterations")
     return result(True, converged)

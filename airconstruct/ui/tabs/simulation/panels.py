@@ -62,7 +62,12 @@ class SolverCard(Card):
         self.iterations.setGroupSeparatorShown(True)
         self.iterations.setSuffix(" it.")
         self.cores = QSpinBox()
-        self.cores.setRange(1, 256)
+        self.cores.setRange(0, 256)
+        self.cores.setSpecialValueText("Auto")  # 0: runner.resolve_cores
+        self.cores.setToolTip(
+            "Nombre de processus du solveur. Auto : tous les cœurs physiques de la "
+            "machine qui calcule, moins pour un petit maillage (un cœur par "
+            "15 000 mailles au plus).")
         self.turbulence = QComboBox()
         for key, label in TURBULENCE.items():
             self.turbulence.addItem(label, key)

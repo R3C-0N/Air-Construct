@@ -37,7 +37,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from .runner import Backend, LogCallback
+from .runner import CPU_SCRIPT, Backend, LogCallback, parse_cpu_info
 
 WSL_UNC_HOSTS = ("wsl$", "wsl.localhost")
 
@@ -75,6 +75,9 @@ RUN_SCRIPT = (
 
 # $1 pid file.
 STOP_SCRIPT = '[ -f "$1" ] && kill -TERM "$(cat "$1")" 2>/dev/null; rm -f "$1"'
+
+# $1 file to create (the stop request of a parallel run, see runner.write_stop_request).
+TOUCH_SCRIPT = ': > "$1"'
 
 # $1 pid file. SIGUSR1 = write the current state and stop (stopAtWriteNowSignal=10).
 WRITE_NOW_SCRIPT = '[ -f "$1" ] && kill -USR1 "$(cat "$1")" 2>/dev/null'
@@ -230,6 +233,8 @@ class WslBackend(Backend):
         self._mirrors: dict[str, _Mirror] = {}
         self._lock = threading.Lock()
         self._current_pidfile: tuple[str | None, str] | None = None  # (distro, path)
+        self._current_dir: tuple[str | None, str] | None = None  # (distro, Linux case dir)
+        self._cpus: int | None = None
 
     # -- low level
 
@@ -409,6 +414,7 @@ class WslBackend(Backend):
         )
         with self._lock:
             self._current_pidfile = (distro, pidfile)
+            self._current_dir = (distro, target)
         try:
             assert proc.stdout is not None
             for raw in proc.stdout:
@@ -418,6 +424,7 @@ class WslBackend(Backend):
         finally:
             with self._lock:
                 self._current_pidfile = None
+                self._current_dir = None
         if not in_place:
             self.pull(cwd)
         return code
@@ -431,6 +438,28 @@ class WslBackend(Backend):
             self._call(["sh", "-c", STOP_SCRIPT, "airconstruct-stop", pidfile],
                        distro=distro, check=False)
 
+
+    def touch(self, cwd: Path, name: str) -> None:
+        """Create ``name`` in the Linux copy of the case being run (``cwd`` is its
+        Windows side, the copy is the one that the solver reads)."""
+        with self._lock:
+            current = self._current_dir
+        if current is None:
+            return
+        distro, target = current
+        self._call(["sh", "-c", TOUCH_SCRIPT, "airconstruct-touch", f"{target}/{name}"],
+                   distro=distro, check=False)
+
+    def cpu_count(self) -> int:
+        """Physical cores WSL gives the Linux side (all of the PC's by default)."""
+        if self._cpus is None:
+            try:
+                out = _decode(self._call(["sh", "-c", CPU_SCRIPT, "airconstruct-cpus"],
+                                         check=False).stdout)
+            except (RuntimeError, OSError):
+                out = ""
+            self._cpus = parse_cpu_info(out) if out.strip() else max(1, os.cpu_count() or 1)
+        return self._cpus
 
     def write_now(self) -> None:
         """Ask the running solver to write its current state and exit cleanly."""

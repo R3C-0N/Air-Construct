@@ -37,6 +37,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .runner import ParallelPlan
+
 #: where a node keeps the copies of the cases it helps with (relative to its $HOME)
 NODE_ROOT = ".cache/airconstruct/cluster"
 #: SSH key the master uses for its nodes (created on demand, no passphrase)
@@ -236,6 +238,35 @@ class ClusterConfig:
         """Delete the copies of the case on the nodes (never fails)."""
         return ["bash", "-c", CLEAN_SCRIPT, "airconstruct-cluster-clean",
                 self.ssh_config(), *self.host_args(local_slots)]
+
+
+@dataclass
+class ClusterPlan(ParallelPlan):
+    """runner.ParallelPlan over this computer and the active hosts of ``config``:
+    ``local_cores`` processes here, then each host's slots (``cores`` is the total)."""
+
+    config: ClusterConfig = field(default_factory=ClusterConfig)
+    local_cores: int = 1
+
+    @classmethod
+    def of(cls, config: ClusterConfig, local_cores: int) -> ClusterPlan:
+        local = max(1, int(local_cores))
+        return cls(cores=config.total_slots(local), config=config, local_cores=local)
+
+    def solve(self, app: str) -> list[str]:
+        return self.config.solve_argv(self.local_cores, [app, "-parallel"])
+
+    def sync(self, full: bool = True) -> list[str]:
+        """Before each solver launch: copy the case (full) or system/ to the hosts."""
+        return self.config.sync_argv(self.local_cores, full)
+
+    def gather(self) -> list[str]:
+        """Before reconstructPar: bring the hosts' processor directories back."""
+        return self.config.gather_argv(self.local_cores)
+
+    def clean(self) -> list[str]:
+        """After the run: delete the hosts' copies (never fails)."""
+        return self.config.clean_argv(self.local_cores)
 
 
 def config_path() -> Path:

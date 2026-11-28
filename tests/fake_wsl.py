@@ -104,6 +104,13 @@ def main(args: list[str]) -> int:
             with open(host(pidfile), "w") as f:
                 f.write(str(child.pid))
             return child.wait()
+        if name == "airconstruct-touch":
+            open(host(params[0]), "w").close()
+            return 0
+        if name == "airconstruct-cpus":
+            out.write(os.environ.get("FAKE_WSL_CPUS", "# Core,Socket\n0,0\n0,0\n1,0\n1,0\n"
+                                     "nproc=4\n").encode())
+            return 0
         if name == "airconstruct-stop":
             try:
                 with open(host(params[0])) as f:
