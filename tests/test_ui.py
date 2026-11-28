@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -231,6 +232,27 @@ def test_window_save_load(qapp, tmp_path, settings):
     assert win.load_case(p)
     assert _close(win.project.case, Case.load(EXAMPLE))
     assert win.recent_files()[0] == str(p.resolve())
+    win.close()
+
+
+def test_startup_reopens_last_project(qapp, tmp_path, settings):
+    first = make_window(tmp_path, settings)
+    p = tmp_path / "dernier.yaml"
+    assert first.write_case(p)
+    first.close()
+    win = make_window(tmp_path, settings, case=None)
+    win.open_startup_project()
+    assert Path(win.project.path).resolve() == p.resolve()
+    assert _close(win.project.case, Case.load(EXAMPLE))
+    win.close()
+
+
+def test_startup_without_recent_is_an_empty_box(qapp, tmp_path, settings):
+    settings.setValue("recent_files", [str(tmp_path / "supprime.yaml")])  # gone
+    win = make_window(tmp_path, settings, case=None)
+    win.open_startup_project()
+    assert win.project.path is None
+    assert win.project.data["components"] == [] and win.project.data["openings"] == []
     win.close()
 
 
