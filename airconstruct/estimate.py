@@ -19,6 +19,19 @@ PARALLEL_EFFICIENCY = 0.8  # speed-up = cores ** PARALLEL_EFFICIENCY
 MESHING_S = 3.0
 
 
+def estimate_cores(case: Case, n_cells: int) -> int:
+    """Cores the run will use (runner.resolve_cores) without asking the machine that
+    runs OpenFOAM: for automatic (0), half the logical CPUs of this one (hyperthreading)."""
+    import os
+
+    from .runner import MIN_CELLS_PER_CORE
+
+    if case.solver.cores > 0:
+        return case.solver.cores
+    physical = max(1, (os.cpu_count() or 2) // 2)
+    return max(1, min(physical, n_cells // MIN_CELLS_PER_CORE))
+
+
 def estimate_runtime_s(case: Case, n_cells: int | None = None) -> float:
     """Rough wall time [s] of run_case for this case (meshing + solve)."""
     if n_cells is None:
@@ -27,7 +40,7 @@ def estimate_runtime_s(case: Case, n_cells: int | None = None) -> float:
         n_cells = plan_mesh(case).n_cells
     per_cell = (FLOW_ITERATIONS * SECONDS_PER_CELL_ITER_FLOW
                 + ENERGY_ITERATIONS * SECONDS_PER_CELL_ITER_ENERGY)
-    solve = n_cells * per_cell / max(1, case.solver.cores) ** PARALLEL_EFFICIENCY
+    solve = n_cells * per_cell / estimate_cores(case, n_cells) ** PARALLEL_EFFICIENCY
     return MESHING_S + n_cells * 2e-5 + solve
 
 

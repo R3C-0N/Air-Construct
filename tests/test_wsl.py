@@ -288,3 +288,34 @@ def test_safe_extract_skips_escapes(tmp_path):
         wsl._safe_extract(tar, dest)
     assert (dest / "ok" / "T").exists() and not (tmp_path / "evil").exists()
 
+
+
+def test_touch_creates_the_file_in_the_running_linux_copy(fake, case_dir):
+    """How a parallel solver is asked to stop (runner.write_stop_request): the file
+    must appear where the solver runs, not on the Windows side."""
+    b = fake.backend()
+    script = ("import os, time\n"
+              "for _ in range(600):\n"
+              "    if os.path.exists('airconstructStop1'): print('seen'); break\n"
+              "    time.sleep(0.05)\n")
+    lines: list[str] = []
+    result = {}
+    t = threading.Thread(target=lambda: result.update(
+        code=b.run(["python3", "-c", script], case_dir, on_line=lines.append)))
+    start = time.monotonic()
+    t.start()
+    pidfiles = fake.linux / "tmp"
+    while not (pidfiles.exists() and any(pidfiles.iterdir())):
+        assert time.monotonic() - start < 30, "solver did not start"
+        time.sleep(0.05)
+    b.touch(case_dir, "airconstructStop1")
+    t.join(30)
+    assert result["code"] == 0 and lines == ["seen"]
+    b.touch(case_dir, "airconstructStop2")  # nothing running: ignored
+    assert not (case_dir / "airconstructStop2").exists()
+
+
+def test_cpu_count_from_wsl(fake, monkeypatch):
+    assert fake.backend().cpu_count() == 2  # default fake: 2 cores, 4 threads
+    monkeypatch.setenv("FAKE_WSL_CPUS", "nproc=12\n")
+    assert fake.backend().cpu_count() == 12

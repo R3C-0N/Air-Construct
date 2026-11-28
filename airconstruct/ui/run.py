@@ -425,7 +425,13 @@ class RunController(QObject):
         elif line.startswith("$ "):
             words = line[2:].split()
             cmd = words[0] if words else ""
-            if cmd not in ("mpirun",) and not cmd.startswith("chtMultiRegion"):
+            if cmd == "decomposePar":
+                self.phase = "mesh"
+                self._on_stage("Découpage du maillage entre les cœurs")
+            elif cmd == "reconstructPar":
+                self.phase = "post"
+                self._on_stage("Rassemblement des résultats des cœurs")
+            elif cmd not in ("mpirun",) and not cmd.startswith("chtMultiRegion"):
                 self.phase = "mesh"
                 self._on_stage(f"Maillage ({cmd})")
 

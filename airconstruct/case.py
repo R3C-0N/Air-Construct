@@ -298,7 +298,9 @@ class Refinement(BaseModel):
 class Solver(BaseModel):
     iterations: int = 20000  # cap on total solver iterations
     probe_interval: int = Field(default=10, ge=1)  # iterations between probe samples
-    cores: int = 1
+    # parallel processes of the solver; 0 = automatic (runner.resolve_cores: the physical
+    # cores of the machine running OpenFOAM, fewer for a small mesh)
+    cores: int = Field(default=0, ge=0)
     turbulence: str = "kOmegaSST"  # or "laminar"
     gravity: bool = True
     convergence_tol: float = 1e-4

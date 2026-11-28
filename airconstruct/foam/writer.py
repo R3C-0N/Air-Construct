@@ -108,6 +108,8 @@ def _control_dict(case: Case) -> dict:
         # live monitors (function objects) written by the runner, see foam/monitors.py,
         # then the probes of the case
         "functions": {"monitors": Raw('#includeIfPresent "monitors"'),
+                      # the runner's stop request in parallel runs (runner.write_stop_request)
+                      "stopRequest": Raw('#includeIfPresent "stopRequest"'),
                       **(probe_functions(case) if case.probes else {})},
     }
 
@@ -209,13 +211,50 @@ def _solid_solution(case: Case) -> dict:
     }
 
 
-def _decompose(n: int) -> dict:
-    return {"numberOfSubdomains": n, "method": "scotch"}
+def split_counts(n: int, divisions: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Processors along x, y, z (product n) that cut the structured grid of
+    ``divisions`` cells with the fewest faces between processors."""
+    dx, dy, dz = (max(1, int(v)) for v in divisions)
+    best: tuple[float, tuple[int, int, int]] | None = None
+    for px in range(1, n + 1):
+        if n % px:
+            continue
+        for py in range(1, n // px + 1):
+            if (n // px) % py:
+                continue
+            pz = n // px // py
+            cut = (px - 1) * dy * dz + (py - 1) * dx * dz + (pz - 1) * dx * dy
+            # splitting an axis into more slabs than it has cells leaves processors empty
+            over = sum(max(0, p - d) for p, d in ((px, dx), (py, dy), (pz, dz)))
+            key = (over, cut)
+            if best is None or key < best[0]:
+                best = (key, (px, py, pz))
+    assert best is not None
+    return best[1]
 
 
-def write_case_setup(case: Case, case_dir: Path) -> None:
-    """Write constant/ and system/ files (not the mesh dicts)."""
+def _decompose(n: int, divisions: tuple[int, int, int] | None = None) -> dict:
+    """decomposeParDict for n processors. The mesh is a structured grid, so a
+    geometric split along the axes ("hierarchical") cuts as few faces as a graph
+    partitioner, and unlike scotch it needs no optional library (the Debian/Ubuntu
+    OpenFOAM packages ship without it)."""
+    if n <= 1:
+        return {"numberOfSubdomains": 1, "method": "simple",
+                "simpleCoeffs": {"n": "(1 1 1)"}}
+    px, py, pz = split_counts(n, divisions or (n, 1, 1))
+    coeffs = {"n": f"({px} {py} {pz})", "order": "xyz"}
+    # "coeffs" for v2006+, "hierarchicalCoeffs" for older versions
+    return {"numberOfSubdomains": n, "method": "hierarchical",
+            "coeffs": coeffs, "hierarchicalCoeffs": coeffs}
+
+
+def write_case_setup(case: Case, case_dir: Path, cores: int | None = None) -> None:
+    """Write constant/ and system/ files (not the mesh dicts). ``cores``: number of
+    solver processes the decomposeParDicts are written for (default case.solver.cores,
+    0 meaning one)."""
     d = Path(case_dir)
+    n_proc = max(1, case.solver.cores if cores is None else cores)
+    decompose = _decompose(n_proc, plan_mesh(case).divisions)
     air = case.fluid_region
     solids = case.solid_regions
     write_foam_dict(
@@ -242,10 +281,10 @@ def write_case_setup(case: Case, case_dir: Path) -> None:
     # top-level fvSchemes/fvSolution are needed by mesh utilities
     write_foam_dict(sysd / "fvSchemes", _solid_schemes())
     write_foam_dict(sysd / "fvSolution", {})
-    write_foam_dict(sysd / "decomposeParDict", _decompose(max(1, case.solver.cores)))
+    write_foam_dict(sysd / "decomposeParDict", decompose)
     write_foam_dict(sysd / air / "fvSchemes", _fluid_schemes())
     write_foam_dict(sysd / air / "fvSolution", _fluid_solution(case))
-    write_foam_dict(sysd / air / "decomposeParDict", _decompose(max(1, case.solver.cores)))
+    write_foam_dict(sysd / air / "decomposeParDict", decompose)
     for comp in case.components:
         cs = d / "constant" / comp.name
         write_foam_dict(cs / "thermophysicalProperties", _solid_thermo(case, comp))
@@ -254,7 +293,7 @@ def write_case_setup(case: Case, case_dir: Path) -> None:
             write_foam_dict(cs / "fvOptions", _heat_source(comp))
         write_foam_dict(sysd / comp.name / "fvSchemes", _solid_schemes())
         write_foam_dict(sysd / comp.name / "fvSolution", _solid_solution(case))
-        write_foam_dict(sysd / comp.name / "decomposeParDict", _decompose(max(1, case.solver.cores)))
+        write_foam_dict(sysd / comp.name / "decomposeParDict", decompose)
     grilles = _grille_sources(case, grille_depth(case, plan_mesh(case).cell_size))
     if grilles:
         write_foam_dict(c / "fvOptions", grilles)
