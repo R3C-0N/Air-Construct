@@ -434,3 +434,46 @@ def test_stream_script_stops_a_silent_command():
     code = stream_script(LocalBackend(bashrc=""), ["sh", "-c", "echo start; sleep 30"], "",
                          lines.append, idle_timeout=0.5)
     assert code == IDLE_TIMEOUT_CODE and lines == ["start"]
+
+
+def test_host_check_with_openfoam_whose_bashrc_reads_stdin(net):
+    """Sourcing OpenFOAM's bashrc on the node used to swallow the rest of a probe sent on
+    stdin ("bash -s"): the test then failed with an empty SSH error."""
+    home = net / "10.0.0.9"
+    etc = home / "OpenFOAM" / "OpenFOAM-v2406" / "etc"
+    bin_dir = home / "OpenFOAM" / "bin"
+    etc.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    _exe(bin_dir / "chtMultiRegionSimpleFoam", "#!/bin/sh\n")
+    (etc / "bashrc").write_text(
+        "cat >/dev/null\n"  # reads stdin, as some setups do
+        "export WM_PROJECT_VERSION=v2406\n"
+        f'export PATH="{bin_dir}:$PATH"\n')
+    res = check_host(Host(address="10.0.0.9", slots=1), LocalBackend(bashrc=""))
+    assert res.details.get("node_version") == "v2406", res.details
+    assert res.ok, res.message
+
+
+def test_empty_ssh_error_is_explained():
+    res = parse_check("local_version=v2406\nssh_error=\n", Host(address="a"))
+    assert not res.ok and "sans message" in res.message and "local_" not in res.message
+    res = parse_check("ssh=ok\nnode_shell=airconstruct-shell:Linux %OS%\nnode_exit=1\n"
+                      "node_output=bash: line 1: oops\n", Host(address="a"))
+    assert not res.ok and "rien renvoyé (code 1) : bash: line 1: oops" in res.message
+
+
+def test_missing_local_mpirun_is_reported():
+    text = ("local_version=v2406\nlocal_mpi=\nssh=ok\nnode_host=pc2\nnode_cores=8\n"
+            "node_version=v2406\nnode_solver=/x\nnode_mpi=mpirun (Open MPI) 4.1.6\n"
+            "node_writable=1\n")
+    res = parse_check(text, Host(address="pc2"))
+    assert not res.ok and "sur cet ordinateur" in res.message and "openmpi-bin" in res.message
+
+
+def test_host_check_when_the_openfoam_bashrc_ends_the_shell(net):
+    etc = net / "10.0.0.10" / "OpenFOAM" / "OpenFOAM-v2406" / "etc"
+    etc.mkdir(parents=True)
+    (etc / "bashrc").write_text("exit 1\n")
+    res = check_host(Host(address="10.0.0.10", slots=1), LocalBackend(bashrc=""))
+    assert not res.ok and "s'est arrêté en chargeant" in res.message
+    assert "OpenFOAM-v2406/etc/bashrc" in res.message

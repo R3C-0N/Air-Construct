@@ -330,7 +330,7 @@ RANK_WRAPPER = (
     'if [ -z "$b" ] && ! command -v "$0" >/dev/null 2>&1; then '
     "b=$(ls -d /usr/lib/openfoam/openfoam*/etc/bashrc /opt/openfoam*/etc/bashrc "
     '"$HOME"/OpenFOAM/OpenFOAM-v*/etc/bashrc 2>/dev/null | sort -V | tail -n 1); fi; '
-    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1; fi; exec "$0" "$@"'
+    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; fi; exec "$0" "$@"'
 )
 
 # $1 number of mpirun options N, $2..$N+1 the options, then the solver argv.
@@ -386,17 +386,22 @@ WINDOWS_SHELL_HELP = (
 # $1 ssh config, $2 address, $3 bashrc on the node. Prints key=value lines, local_* for
 # the master, then the node's (prefixed node_).
 _PROBE = (
+    # what does not need OpenFOAM first: if sourcing its bashrc ends the shell, the test
+    # still says so instead of returning nothing
+    'echo "host=$(hostname)"; echo "cores=$(nproc 2>/dev/null)"; '
+    f'mkdir -p "$HOME/{NODE_ROOT}" 2>/dev/null && [ -w "$HOME/{NODE_ROOT}" ] '
+    '&& echo "writable=1"; '
     'b="$1"; if [ -z "$b" ] && ! command -v chtMultiRegionSimpleFoam >/dev/null 2>&1; then '
     "b=$(ls -d /usr/lib/openfoam/openfoam*/etc/bashrc /opt/openfoam*/etc/bashrc "
     '"$HOME"/OpenFOAM/OpenFOAM-v*/etc/bashrc 2>/dev/null | sort -V | tail -n 1); fi; '
-    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1; fi; '
-    'echo "host=$(hostname)"; echo "cores=$(nproc 2>/dev/null)"; '
+    'echo "bashrc=$b"; '
+    # </dev/null: OpenFOAM's bashrc must not read the caller's stdin
+    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; fi; '
+    'echo "sourced=1"; '
     'echo "version=${WM_PROJECT_VERSION:-}"; '
     'echo "solver=$(command -v chtMultiRegionSimpleFoam)"; '
     'echo "mpi=$(mpirun --version 2>/dev/null | head -n 1)"; '
-    'echo "orted=$(command -v orted prted 2>/dev/null | head -n 1)"; '
-    f'mkdir -p "$HOME/{NODE_ROOT}" 2>/dev/null && [ -w "$HOME/{NODE_ROOT}" ] '
-    '&& echo "writable=1"'
+    'echo "orted=$(command -v orted prted 2>/dev/null | head -n 1)"; exit 0'
 )
 TEST_SCRIPT = (
     "# airconstruct-cluster-test\n" + _PROLOGUE +
@@ -408,10 +413,16 @@ TEST_SCRIPT = (
     'echo "ssh_error=$(echo "$shell" | tail -n 3 | tr "\\n" " ")"; exit 0; fi; '
     'echo "ssh=ok"; echo "node_shell=$(echo "$shell" | tr "\\r\\n" "  ")"; '
     'case "$shell" in *airconstruct-shell:Linux*) ;; *) exit 0;; esac; '
-    'out=$(printf "%s" "$probe" | node "$h" "bash -s -- \'$b\'" 2>&1); '
-    'code=$?; if [ $code -ne 0 ]; then '
+    # the probe goes as an argument (base64): sent on stdin to "bash -s", anything in
+    # it that reads stdin (e.g. sourcing OpenFOAM's bashrc) would swallow the rest
+    'p64=$(printf "%s" "$probe" | base64 | tr -d "\\n"); '
+    'out=$(node "$h" "bash -c \\"\\$(echo $p64 | base64 -d)\\" probe \'$b\'" '
+    '</dev/null 2>&1); code=$?; '
+    'if [ $code -eq 255 ]; then '
     'echo "ssh_error=$(echo "$out" | tail -n 3 | tr "\\n" " ")"; exit 0; fi; '
-    'echo "$out" | grep "=" | sed "s/^/node_/"'
+    'echo "node_exit=$code"; '
+    'echo "$out" | grep "^[a-z_]*=" | sed "s/^/node_/"; '
+    'echo "node_output=$(echo "$out" | grep -v "^[a-z_]*=" | tail -n 3 | tr "\\n" " ")"'
 )
 
 # Prints the master's public key (created if needed) and its addresses.
@@ -444,7 +455,10 @@ def parse_check(text: str, host: Host) -> HostCheck:
         if sep and re.fullmatch(r"[a-z_]+", k):
             info[k] = v.strip()
     if "ssh_error" in info or info.get("ssh") != "ok":
-        err = info.get("ssh_error", "") or text.strip()[-200:]
+        err = info.get("ssh_error", "")
+        if not err:
+            return HostCheck(False, "SSH : la connexion a échoué sans message d'erreur "
+                             "(vérifiez l'adresse, le port et l'utilisateur)", info)
         if "Permission denied" in err:
             why = ("connexion refusée : la clé de cet ordinateur n'est pas dans "
                    "~/.ssh/authorized_keys sur la machine distante")
@@ -462,6 +476,15 @@ def parse_check(text: str, host: Host) -> HostCheck:
     shell = info.get("node_shell")
     if shell is not None and "airconstruct-shell:Linux" not in shell:
         return HostCheck(False, f"{host.name} : {WINDOWS_SHELL_HELP}", info)
+    if "node_host" in info and "node_sourced" not in info and info.get("node_bashrc"):
+        return HostCheck(False, f"{host.name} : le shell s'est arrêté en chargeant "
+                         f"{info['node_bashrc']} (bashrc d'OpenFOAM) ; essayez-le à la main "
+                         "sur la machine avec « bash -c '. <ce fichier>; echo ok' »", info)
+    probed = ("node_host", "node_cores", "node_writable", "node_mpi", "node_solver")
+    if not any(k in info for k in probed):  # connected, but the probe printed nothing
+        out = info.get("node_output", "").strip()
+        return HostCheck(False, f"{host.name} : le test n'a rien renvoyé (code "
+                         f"{info.get('node_exit', '?')})" + (f" : {out}" if out else ""), info)
     cores = None
     try:
         cores = int(info.get("node_cores", ""))
@@ -477,6 +500,9 @@ def parse_check(text: str, host: Host) -> HostCheck:
         problems.append(f"OpenFOAM {nv} au lieu de {lv} sur cet ordinateur")
         installable = True
     lm, nm = info.get("local_mpi", ""), info.get("node_mpi", "")
+    if not lm:
+        problems.append("Open MPI (mpirun) introuvable sur cet ordinateur : "
+                        "sudo apt-get install -y openmpi-bin")
     if not nm:
         problems.append("Open MPI (mpirun) introuvable")
     elif lm and _mpi_version(lm) and _mpi_version(nm) != _mpi_version(lm):
