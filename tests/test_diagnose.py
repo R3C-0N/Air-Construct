@@ -131,3 +131,17 @@ def test_heat_trapped_and_unmeshed(case, tmp_path):
     _boundary(tmp_path, "ram", ["walls"])  # ram meshed, but touches only the enclosure wall
     ds = check_mesh(case, tmp_path)
     assert [(d.code, d.part) for d in ds] == [("heat_trapped", "ram")]
+
+
+def test_unreachable_cluster_computer(case, tmp_path):
+    _log(tmp_path, "cluster", "--- 10.0.0.2: processor2 -> /home/x\n"
+         "ssh: connect to host 10.0.0.2 port 2222: Connection refused\n"
+         "cannot reach 10.0.0.2 over SSH\n")
+    codes = [d.code for d in diagnose(case, tmp_path, _result(
+        tmp_path, errors=["bash -c ... airconstruct-cluster-sync failed (exit 2)"]))]
+    assert "cluster_error" in codes
+    # the same words in a run without cluster say nothing about other computers
+    other = tmp_path / "other"
+    other.mkdir()
+    _log(other, "chtMultiRegionSimpleFoam", "Connection refused\n")
+    assert "cluster_error" not in [d.code for d in diagnose(case, other, _result(other))]

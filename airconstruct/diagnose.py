@@ -19,6 +19,7 @@ Codes:
   temperature_runaway  a region's temperature went out of any physical range
   setup_error          OpenFOAM rejected a case file (missing keyword, unknown type...)
   mpi_error            parallel run could not start
+  cluster_error        another computer of a distributed run could not take part
   disk_full            no space left on the disk
   out_of_memory        the solver was killed (usually by the system, out of memory)
   not_converged        the iteration budget ran out, with the part still moving most
@@ -208,6 +209,16 @@ def diagnose(case: Case, case_dir: Path, result=None) -> list[Diagnosis]:
         out.append(Diagnosis("openfoam_missing", "error",
                              "OpenFOAM ou l'un de ses outils n'a pas pu être lancé.", None,
                              "Vérifiez l'installation d'OpenFOAM (WSL2 sous Windows)."))
+    cluster_failure = re.search(
+        r"cannot reach|Permission denied|Connection refused|timed out|No route to host|"
+        r"Host key verification|ORTE was unable|(?:orted|prted): command not found|"
+        r"unable to reliably start", everything)
+    if ("cluster" in logs or "airconstruct-cluster" in errors) and cluster_failure:
+        out.append(Diagnosis(
+            "cluster_error", "error",
+            "Un des autres ordinateurs n'a pas pu participer au calcul.", None,
+            "Ouvrez Simulation > Autres ordinateurs… et testez chaque machine, ou "
+            "désactivez le calcul réparti."))
     if re.search(r"not enough slots|mpirun (?:was unable|noticed|detected)|MPI_ABORT", everything):
         out.append(Diagnosis("mpi_error", "error", "Le calcul parallèle n'a pas pu démarrer.",
                              None, "Réduisez le nombre de cœurs ou passez à 1 cœur."))

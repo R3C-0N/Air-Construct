@@ -11,6 +11,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["AIRCONSTRUCT_NO_3D"] = "1"
+# never read (or write) this computer's real "Autres ordinateurs" settings
+os.environ.setdefault("AIRCONSTRUCT_CLUSTER_CONFIG",
+                      os.path.join(os.path.dirname(__file__), ".cluster-test-none.json"))
 
 from airconstruct.case import Case
 from airconstruct.results import ComponentResult, Summary

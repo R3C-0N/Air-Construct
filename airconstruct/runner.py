@@ -249,6 +249,7 @@ def run_case(
     monitors: bool = True,
     resume: bool = False,
     case_dir: Path | None = None,
+    cluster=None,
 ) -> RunResult:
     """Full pipeline in work_dir/<case.name>. Returns when the solver ends.
 
@@ -272,6 +273,10 @@ def run_case(
     iterations: raise case.solver.iterations) instead of starting over; only solver
     settings may differ from the case it was started with. The state of the run
     (running, stopped, converged...) is kept in <case_dir>/run.json, see read_state.
+
+    cluster (cluster.ClusterConfig) spreads the solver over other computers of the
+    network: case.solver.cores stays the number of cores of this computer, each active
+    host adds its own (see cluster.py).
     """
     from .foam.monitors import write_monitors
     from .foam.writer import SOLVER_APP, write_case_setup, write_initial_fields
@@ -361,7 +366,16 @@ def run_case(
         return code == 0
 
     stopped = False
-    write_case_setup(case, case_dir)
+    local_cores = max(1, case.solver.cores)
+    if cluster is not None and not cluster.active():
+        cluster = None
+    setup = case
+    if cluster is not None:
+        setup = case.model_copy(deep=True)
+        setup.solver.cores = cluster.total_slots(local_cores)
+        log(f"--- cluster: {local_cores} cores here + "
+            + ", ".join(f"{h.slots} on {h.name}" for h in cluster.active_hosts()))
+    write_case_setup(setup, case_dir)
     write_monitors(case, case_dir, monitors)
     if resume:
         log(f"--- resuming from iteration {start_it}")
@@ -377,12 +391,15 @@ def run_case(
         for d in check_case(case) + check_mesh(case, case_dir):
             log(f"--- {d.severity}: {d.message}")
 
-    cores = max(1, case.solver.cores)
+    cores = max(1, setup.solver.cores)
     if cores > 1:
         decompose = ["decomposePar", "-allRegions", "-force"] + (["-latestTime"] if resume else [])
         if not step(decompose, "decomposePar"):
             return result(False)
-        solve = ["mpirun", "--oversubscribe", "-np", str(cores), SOLVER_APP, "-parallel"]
+        if cluster is not None:
+            solve = cluster.solve_argv(local_cores, [SOLVER_APP, "-parallel"])
+        else:
+            solve = ["mpirun", "--oversubscribe", "-np", str(cores), SOLVER_APP, "-parallel"]
     else:
         solve = [SOLVER_APP]
     # SIGUSR1 (10) = write the current state and stop; how phases are ended cleanly
@@ -392,6 +409,15 @@ def run_case(
     fv_air = case_dir / "system" / case.fluid_region / "fvSolution"
     budget = case.solver.iterations
     monitor_state = {"on": monitors}
+    synced = {"full": False}
+
+    def solve_step(watch: Callable[[str], None]) -> bool:
+        if cluster is not None:  # the nodes need this phase's system/ (and the case once)
+            if not step(cluster.sync_argv(local_cores, full=not synced["full"]),
+                        "cluster", mode="a"):
+                return False
+            synced["full"] = True
+        return step(solve, SOLVER_APP, watch, mode="a")
 
     def set_phase(frozen: bool, end: int) -> None:
         txt = control.read_text()
@@ -438,7 +464,7 @@ def run_case(
                 backend.write_now()
 
         n_errors = len(errors)
-        ok = step(solve, SOLVER_APP, watch, mode="a")
+        ok = solve_step(watch)
         if not ok and parser.iteration == start and monitor_state["on"]:
             # some OpenFOAM builds cannot run function objects at all (e.g. the Debian
             # v1912 package fails in functionObjectList::read): retry without them
@@ -446,7 +472,7 @@ def run_case(
             del errors[n_errors:]
             log("--- the solver failed to start with the live monitors, retrying without them")
             write_monitors(case, case_dir, False)
-            ok = step(solve, SOLVER_APP, watch, mode="a")
+            ok = solve_step(watch)
         parser.close()
         monitor.flush()
         return ok
@@ -473,8 +499,12 @@ def run_case(
         if drift < max(0.2, 0.01 * rise):  # buoyancy moved temperatures by < 1 % of the rise
             converged = parser.flow_converged()
             break
+    if cluster is not None and not step(cluster.gather_argv(local_cores), "cluster", mode="a"):
+        return result(False)
     if cores > 1 and not step(["reconstructPar", "-allRegions", "-latestTime"], "reconstructPar"):
         return result(False)
+    if cluster is not None:
+        step(cluster.clean_argv(local_cores), "cluster", mode="a")
     if converged:
         log(f"Converged after {parser.iteration} iterations")
     return result(True, converged)
