@@ -29,7 +29,7 @@ def _check(case: Case) -> None:
     print(f"Mesh: {plan.divisions[0]} x {plan.divisions[1]} x {plan.divisions[2]} = "
           f"{plan.n_cells:,} cells (precision level {case.precision.level})")
     print(f"Estimated run time: {format_duration(estimate_runtime_s(case, plan.n_cells))} "
-          f"on {case.solver.cores} core(s)")
+          f"on {case.solver.cores or 'all available'} core(s)")
     for w in plan.warnings:
         print(f"Warning: {w}")
     est = estimate_flow(case)
@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("case")
     r.add_argument("--out", default="runs", help="work directory (default: runs)")
     r.add_argument("--level", type=int, help="override the precision level (1-5)")
-    r.add_argument("--cores", type=int, help="override the number of cores")
+    r.add_argument("--cores", type=int, help="override the number of cores (0: automatic)")
     r.add_argument("--quiet", action="store_true", help="only print phase changes")
     rs = sub.add_parser("resume", help="continue a stopped run from its last iteration")
     rs.add_argument("case_dir")
@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.level:
         case.precision.level = a.level
-    if a.cores:
+    if a.cores is not None:
         case.solver.cores = a.cores
     from .runner import detect_backend, run_case
 

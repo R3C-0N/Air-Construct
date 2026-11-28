@@ -173,7 +173,8 @@ TOOLS: list[dict] = [
           "enclosure [x, y, z], ambient_temperature °C, ambient_pressure Pa, fluid, walls "
           "{mode: adiabatic|exchange, material, thickness, h_external, t_external, "
           "emissivity, faces: {<face>: {...}}}, precision {level 1-5, cell_size}, solver "
-          "{iterations, turbulence: kOmegaSST|laminar, gravity, convergence_tol, cores}.",
+          "{iterations, turbulence: kOmegaSST|laminar, gravity, convergence_tol, "
+          "cores (0 = automatic: every physical core)}.",
           _obj({"changes": {"type": "object"}}, ("changes",)), title="Réglages du cas"),
     _tool("add_part", "Add a part (box). Without origin it is centred on the floor, or on "
           "top of the part named 'on'. Returns the name given (made unique) and its box.",

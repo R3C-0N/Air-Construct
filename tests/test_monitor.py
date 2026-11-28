@@ -89,7 +89,8 @@ def test_monitor_objects(case):
 def test_control_dict_includes_the_monitors(case, tmp_path):
     write_case_setup(case, tmp_path)
     cd = (tmp_path / "system" / "controlDict").read_text()
-    assert re.search(r"functions\s*\{\s*#includeIfPresent \"monitors\"\s*\}", cd)
+    assert re.search(r"functions\s*\{\s*#includeIfPresent \"monitors\"\s*"
+                     r"#includeIfPresent \"stopRequest\"\s*\}", cd)
     # no key glued to its value (16+ character keys)
     assert "writeCompression off;" in cd and "runTimeModifiable true;" in cd
     path = write_monitors(case, tmp_path)
