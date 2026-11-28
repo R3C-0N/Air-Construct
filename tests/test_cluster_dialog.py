@@ -112,8 +112,9 @@ def test_install_openfoam_on_a_machine_without_it(qapp, tmp_path):
     results = {"10.0.0.2": missing}
     installs, asked = [], []
 
-    def install(host, password, version, on_progress=None):
+    def install(host, password, version, on_line=None, on_progress=None):
         installs.append((host.address, password, version))
+        on_line("== airconstruct: step 4/4 openfoam2312-default")
         on_progress(0.35)
         results["10.0.0.2"] = HostCheck(True, "pc2 prête", {}, 8)
         return InstallResult(True, "OpenFOAM installé", "/usr/lib/openfoam/openfoam2312/etc/bashrc")
@@ -134,6 +135,10 @@ def test_install_openfoam_on_a_machine_without_it(qapp, tmp_path):
     assert wait_until(qapp, lambda: r in dlg.checks and dlg.checks[r].ok)
     assert asked == ["v2312"] and installs == [("10.0.0.2", "pw", "v2312")]
     assert dlg.host(r).foam_bashrc == "/usr/lib/openfoam/openfoam2312/etc/bashrc"
+    assert dlg.log.isVisibleTo(dlg)
+    log = dlg.log.toPlainText()
+    assert "Installation d'OpenFOAM v2312" in log and "step 4/4 openfoam2312-default" in log
+    assert "✓ OpenFOAM installé" in log
     assert not dlg.install_button.isEnabled()
 
 
@@ -154,3 +159,6 @@ def test_install_cancelled_or_failed(qapp, tmp_path):
     assert not dlg.install_row(r)  # cancelled: nothing happens
     assert dlg.install_row(r)
     assert wait_until(qapp, lambda: "mot de passe sudo refusé" in dlg.table.item(r, 6).text())
+    # the whole message, also outside the (cut) État cell, and in the log
+    assert dlg.detail.isVisibleTo(dlg) and "mot de passe sudo refusé" in dlg.detail.text()
+    assert "✗ Installation d'OpenFOAM : mot de passe sudo refusé" in dlg.log.toPlainText()

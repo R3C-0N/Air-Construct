@@ -368,6 +368,21 @@ CLEAN_SCRIPT = (
     'done; exit 0'
 )
 
+# Sets $shell to what the node's login shell answers and $code to ssh's exit code. A
+# Linux shell prints "airconstruct-shell:Linux"; Windows' own OpenSSH server (cmd.exe or
+# PowerShell, e.g. port 22 of a Windows PC instead of the SSH server inside WSL) does
+# not. ssh exits with 255 when it could not connect. Never reads the caller's stdin.
+_SHELL_CHECK = (
+    'shell=$(node "$h" \'echo airconstruct-shell:$(uname -s 2>/dev/null) %OS%\' '
+    '</dev/null 2>&1); code=$?; '
+)
+
+#: why a node whose SSH server is Windows' own cannot be used
+WINDOWS_SHELL_HELP = (
+    "ce port mène au serveur SSH de Windows, pas à celui d'Ubuntu (WSL) : indiquez le "
+    "port du serveur SSH lancé dans WSL (2222 si vous avez suivi le guide)"
+)
+
 # $1 ssh config, $2 address, $3 bashrc on the node. Prints key=value lines, local_* for
 # the master, then the node's (prefixed node_).
 _PROBE = (
@@ -388,10 +403,15 @@ TEST_SCRIPT = (
     f'h="$1"; b="$2"; probe={shlex.quote(_PROBE)}; '
     'bash -c "$probe" probe "" | sed "s/^/local_/"; '
     'echo "local_ips=$(hostname -I 2>/dev/null)"; '
+    + _SHELL_CHECK +
+    'if [ $code -eq 255 ]; then '
+    'echo "ssh_error=$(echo "$shell" | tail -n 3 | tr "\\n" " ")"; exit 0; fi; '
+    'echo "ssh=ok"; echo "node_shell=$(echo "$shell" | tr "\\r\\n" "  ")"; '
+    'case "$shell" in *airconstruct-shell:Linux*) ;; *) exit 0;; esac; '
     'out=$(printf "%s" "$probe" | node "$h" "bash -s -- \'$b\'" 2>&1); '
     'code=$?; if [ $code -ne 0 ]; then '
     'echo "ssh_error=$(echo "$out" | tail -n 3 | tr "\\n" " ")"; exit 0; fi; '
-    'echo "ssh=ok"; echo "$out" | grep "=" | sed "s/^/node_/"'
+    'echo "$out" | grep "=" | sed "s/^/node_/"'
 )
 
 # Prints the master's public key (created if needed) and its addresses.
@@ -439,6 +459,9 @@ def parse_check(text: str, host: Host) -> HostCheck:
         else:
             why = err or "échec de la connexion SSH"
         return HostCheck(False, f"SSH : {why}", info)
+    shell = info.get("node_shell")
+    if shell is not None and "airconstruct-shell:Linux" not in shell:
+        return HostCheck(False, f"{host.name} : {WINDOWS_SHELL_HELP}", info)
     cores = None
     try:
         cores = int(info.get("node_cores", ""))
@@ -572,13 +595,27 @@ def install_script(version: str = "") -> str:
 # password (one line, possibly empty). Runs the script as root on the node.
 REMOTE_INSTALL_SCRIPT = (
     "# airconstruct-cluster-install\n" + _PROLOGUE +
-    'h="$1"; s="$2"; '
+    'h="$1"; s="$2"; echo "== airconstruct: connecting to $h"; ' + _SHELL_CHECK +
+    'if [ $code -eq 255 ]; then echo "$shell"; echo "airconstruct: ssh failed"; exit 5; fi; '
+    'case "$shell" in *airconstruct-shell:Linux*) ;; *) echo "$shell"; '
+    'echo "airconstruct: not a Linux shell"; exit 4;; esac; '
+    'echo "== airconstruct: connected, running sudo"; '
     'node "$h" "if [ \\$(id -u) = 0 ]; then bash -c \\"\\$(echo $s | base64 -d)\\"; '
-    'else sudo -S -p \'\' bash -c \\"\\$(echo $s | base64 -d)\\"; fi" 2>&1'
+    'elif ! command -v sudo >/dev/null 2>&1; then echo \'airconstruct: sudo not found\'; '
+    'exit 6; else sudo -S bash -c \\"\\$(echo $s | base64 -d)\\"; fi" 2>&1'
+)
+
+#: what sudo (classic sudo and sudo-rs, the default on recent Ubuntu) prints when the
+#: password is wrong, missing or the user may not use sudo
+SUDO_REFUSED = (
+    r"incorrect password|Sorry, try again|no password was provided|password is required|"
+    r"not in the sudoers|incorrect authentication attempt|Authentication failed|"
+    r"authentication failure|Maximum \d+ incorrect|is not allowed to run sudo|"
+    r"a terminal is required"
 )
 
 #: progress markers of foam_setup.INSTALL_SCRIPT -> fraction done
-INSTALL_MARKERS = {"step 1/4": 0.05, "step 2/4": 0.15, "step 3/4": 0.25, "step 4/4": 0.35,
+INSTALL_MARKERS = {"connecting": 0.0, "connected": 0.02, "step 1/4": 0.05, "step 2/4": 0.15, "step 3/4": 0.25, "step 4/4": 0.35,
                    "done": 1.0}
 
 
@@ -589,28 +626,64 @@ class InstallResult:
     foam_bashrc: str = ""  # bashrc to use on the node (set it on the Host)
 
 
+#: an installation that prints nothing for this long is stuck (e.g. waiting for input)
+INSTALL_IDLE_TIMEOUT_S = 30 * 60
+IDLE_TIMEOUT_CODE = 124
+
+
 def stream_script(backend, argv: list[str], stdin_text: str,
-                  on_line: Callable[[str], None] | None = None) -> int:
+                  on_line: Callable[[str], None] | None = None,
+                  idle_timeout: float | None = None) -> int:
     """Run a standalone command through the backend, feeding stdin_text (never logged)
-    and streaming its output lines."""
+    and streaming its output lines. Killed (exit IDLE_TIMEOUT_CODE) when it prints
+    nothing for idle_timeout seconds."""
+    import threading
+    import time
+
     if hasattr(backend, "_base"):  # WslBackend
         cmd, env = backend._base() + argv, backend._env()
         flags = backend._flags()
     else:
         cmd = backend._argv(argv) if hasattr(backend, "_argv") else argv
         env, flags = None, 0
+    posix = os.name == "posix"
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, env=env, creationflags=flags)
+                            stderr=subprocess.STDOUT, env=env, creationflags=flags,
+                            start_new_session=posix)
     assert proc.stdin is not None and proc.stdout is not None
     try:
         proc.stdin.write(stdin_text.encode())
         proc.stdin.close()
     except OSError:
         pass
-    for raw in proc.stdout:
-        if on_line:
-            on_line(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
-    return proc.wait()
+    last = [time.monotonic()]
+    timed_out = threading.Event()
+    done = threading.Event()
+
+    def watchdog() -> None:
+        while not done.wait(min(5.0, idle_timeout / 4)):
+            if time.monotonic() - last[0] > idle_timeout:
+                timed_out.set()
+                try:  # the whole group: a child left holding the pipe would block reading
+                    if posix:
+                        os.killpg(proc.pid, 9)
+                    else:
+                        proc.kill()
+                except OSError:
+                    pass
+                return
+
+    if idle_timeout:
+        threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        for raw in proc.stdout:
+            last[0] = time.monotonic()
+            if on_line:
+                on_line(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        code = proc.wait()
+    finally:
+        done.set()
+    return IDLE_TIMEOUT_CODE if timed_out.is_set() else code
 
 
 def install_openfoam(host: Host, password: str = "", version: str = "", backend=None,
@@ -647,19 +720,27 @@ def install_openfoam(host: Host, password: str = "", version: str = "", backend=
     try:
         code = stream_script(backend, ["bash", "-c", REMOTE_INSTALL_SCRIPT,
                                        "airconstruct-cluster-install", cfg.ssh_config(),
-                                       host.address, script], password + "\n", line)
+                                       host.address, script], password + "\n", line,
+                            idle_timeout=INSTALL_IDLE_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001 - shown to the user
         return InstallResult(False, f"installation impossible : {e}")
     text = "\n".join(tail)
     if code == 0:
         return InstallResult(True, f"OpenFOAM installé ({package})", bashrc)
-    if re.search(r"incorrect password|Sorry, try again|no password was provided|"
-                 r"a password is required|not in the sudoers", text):
+    if code == IDLE_TIMEOUT_CODE:
+        why = (f"plus aucune nouvelle de la machine depuis {INSTALL_IDLE_TIMEOUT_S // 60} min, "
+               "installation interrompue (voir le journal)")
+    elif code == 4 or "airconstruct: not a Linux shell" in text:
+        why = WINDOWS_SHELL_HELP
+    elif code == 6 or "airconstruct: sudo not found" in text:
+        why = "sudo n'est pas installé sur cette machine (connectez-vous en root, ou installez sudo)"
+    elif re.search(SUDO_REFUSED, text, re.IGNORECASE):
         why = ("mot de passe sudo refusé (ou cet utilisateur n'a pas le droit "
                "d'utiliser sudo)")
     elif code == 3 or "apt-get not found" in text:
         why = "cette machine n'utilise pas apt-get (Debian ou Ubuntu nécessaire)"
-    elif re.search(r"Permission denied|Connection refused|timed out|No route", text):
+    elif code == 5 or re.search(r"Permission denied \(|Connection refused|timed out|No route",
+                                text):
         why = "connexion SSH impossible, testez d'abord la machine"
     else:
         last = next((t for t in reversed(tail) if t.strip()), "")

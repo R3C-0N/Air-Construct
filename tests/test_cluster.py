@@ -42,16 +42,28 @@ while [ $# -gt 0 ]; do
 done
 h="$1"; shift
 if [ -n "$FAKE_SSH_FAIL" ]; then echo "$FAKE_SSH_FAIL" >&2; exit 255; fi
+# Windows' own OpenSSH server (cmd.exe): no POSIX shell behind it
+if [ -n "$FAKE_SSH_WINDOWS" ]; then echo "The system cannot find the path specified."; exit 1; fi
 mkdir -p "$FAKE_NODES/$h"
 HOME="$FAKE_NODES/$h" exec bash -c "$*"
 """
 
 FAKE_SUDO = r"""#!/usr/bin/env bash
-# fake sudo -S -p '' cmd...: checks the password read on stdin
+# fake sudo -S [-p prompt] cmd...: checks the password read on stdin
 [ "$1" = "-S" ] || exit 9
-shift 3
+shift
+if [ "$1" = "-p" ]; then shift 2; fi
+printf "[sudo] password for %s: " "$(/usr/bin/id -un)" >&2
 read -r pw
-if [ "$pw" != "$FAKE_SUDO_PW" ]; then echo "sudo: 1 incorrect password attempt" >&2; exit 1; fi
+if [ "$pw" != "$FAKE_SUDO_PW" ]; then
+  if [ -n "$FAKE_SUDO_RS" ]; then  # sudo-rs (recent Ubuntu)
+    echo "sudo: Authentication failed, try again." >&2
+    echo "sudo-rs: Maximum 3 incorrect authentication attempts" >&2
+  else
+    echo "sudo: 1 incorrect password attempt" >&2
+  fi
+  exit 1
+fi
 echo "sudo ok"
 exec "$@"
 """
@@ -98,7 +110,8 @@ def net(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_NODES", str(nodes))
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("FAKE_SSH_FAIL", raising=False)
+    for var in ("FAKE_SSH_FAIL", "FAKE_SSH_WINDOWS", "FAKE_SUDO_RS"):
+        monkeypatch.delenv(var, raising=False)
     return nodes
 
 
@@ -367,6 +380,8 @@ def test_install_openfoam_on_a_node_with_sudo(net):
     assert res.ok, lines
     assert res.foam_bashrc == "/usr/lib/openfoam/openfoam2312/etc/bashrc"
     assert progress[-1] == 1.0 and progress == sorted(progress)
+    assert any("connected" in line for line in lines)
+    assert any("step 4/4 openfoam2312-default" in line for line in lines)
     apt = (net / "10.0.0.7" / "apt.log").read_text()
     assert "install -y openfoam2312-default openmpi-bin" in apt
     assert "secret" not in "\n".join(lines)  # the password is never echoed
@@ -387,3 +402,35 @@ def test_missing_or_other_openfoam_is_installable():
     assert parse_check(other, Host(address="a")).installable
     same = base + "node_version=v2406\nnode_solver=/x\n"
     assert not parse_check(same, Host(address="a")).installable
+
+
+def test_install_openfoam_wrong_password_with_sudo_rs(net, monkeypatch):
+    monkeypatch.setenv("FAKE_SUDO_RS", "1")
+    lines = []
+    res = install_openfoam(Host(address="10.0.0.7"), "nope", "v2406", LocalBackend(bashrc=""),
+                           lines.append)
+    assert not res.ok and "mot de passe sudo refusé" in res.message
+    assert any("Authentication failed" in line for line in lines)  # shown in the log
+
+
+def test_windows_ssh_server_is_explained(net, monkeypatch):
+    """Port 22 of a Windows PC reaches Windows' OpenSSH (cmd.exe), not Ubuntu in WSL."""
+    monkeypatch.setenv("FAKE_SSH_WINDOWS", "1")
+    res = check_host(Host(address="10.0.0.8", port=22), LocalBackend(bashrc=""))
+    assert not res.ok and "serveur SSH de Windows" in res.message and "2222" in res.message
+    assert not res.installable
+    res = install_openfoam(Host(address="10.0.0.8", port=22), "secret", "v2406",
+                           LocalBackend(bashrc=""))
+    assert not res.ok and "serveur SSH de Windows" in res.message
+    assert not (net / "10.0.0.8" / "apt.log").exists()
+
+
+def test_stream_script_stops_a_silent_command():
+    from airconstruct.cluster import IDLE_TIMEOUT_CODE, stream_script
+
+    if not POSIX:
+        pytest.skip("needs a POSIX shell")
+    lines = []
+    code = stream_script(LocalBackend(bashrc=""), ["sh", "-c", "echo start; sleep 30"], "",
+                         lines.append, idle_timeout=0.5)
+    assert code == IDLE_TIMEOUT_CODE and lines == ["start"]
