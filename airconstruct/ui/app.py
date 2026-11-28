@@ -48,6 +48,7 @@ from .run import RunController
 from .selection import Selection
 from .statusbar import StatusBar
 from .tabs import TAB_CLASSES, StepTab
+from .tabs.model.library import empty_box
 from .theme import COLORS, apply_theme, ensure_theme, set_prop
 from .units import Units
 from .view import geometry_items
@@ -553,6 +554,16 @@ class MainWindow(QMainWindow):
             return self.load_case(Path(choice))
         return self.new_case(choice)
 
+    def open_startup_project(self) -> None:
+        """At launch without a file: reopen the last saved or opened project when it
+        still exists, else start on an empty box (never on the bundled example)."""
+        recent = self.recent_files()
+        last = Path(recent[0]) if recent else None
+        if (last is not None and last.is_file() and last.suffix.lower() in (".yaml", ".yml")
+                and self.load_case(last)):
+            return
+        self.new_case(empty_box())
+
     def load_case(self, path: Path) -> bool:
         if Path(path).suffix.lower() in cad.SUFFIXES:
             return self.new_project_from_cad(Path(path))
@@ -693,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
     win = MainWindow(assistant=True)
     if case_path is not None:
         win.load_case(case_path)
+    else:
+        win.open_startup_project()
     win.show()
     if setup:  # installer or restart: finish installing WSL2 / OpenFOAM
         QTimer.singleShot(300, win.offer_openfoam_setup)
