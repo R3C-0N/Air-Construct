@@ -79,6 +79,11 @@ def _default_run(case: Case, work_dir: Path, **kwargs):
     if not ok:
         raise BackendUnavailable(msg)
     kwargs.get("on_log", print)(f"Using {msg}")
+    if "cluster" not in kwargs:
+        from ..cluster import ClusterConfig
+
+        cluster = ClusterConfig.load()
+        kwargs["cluster"] = cluster if cluster.active() and not cluster.problem() else None
     return run_case(case, work_dir, backend=backend, **kwargs)
 
 

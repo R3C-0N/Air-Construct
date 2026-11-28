@@ -386,6 +386,7 @@ def run_case(
     resume: bool = False,
     case_dir: Path | None = None,
     parallel: ParallelPlan | None = None,
+    cluster=None,
 ) -> RunResult:
     """Full pipeline in work_dir/<case.name>. Returns when the solver ends.
 
@@ -414,6 +415,11 @@ def run_case(
     overrides it): every region is split with decomposePar and the latest iteration is
     gathered back with reconstructPar when the solver ends, also after a stop or a
     failure, so the results can always be read and resumed.
+
+    cluster (cluster.ClusterConfig) spreads the solver over other computers of the
+    network: resolve_cores(case) processes here, plus the cores of every active host
+    (cluster.ClusterPlan: the case is copied to them before each solver launch and their
+    processor directories come back before reconstructPar).
     """
     from .foam.monitors import write_monitors
     from .foam.writer import SOLVER_APP, write_case_setup, write_initial_fields
@@ -503,7 +509,15 @@ def run_case(
         return code == 0
 
     stopped = False
-    plan = parallel or ParallelPlan(resolve_cores(case, backend))
+    if parallel is None and cluster is not None and cluster.active():
+        from .cluster import ClusterPlan
+
+        plan = ClusterPlan.of(cluster, resolve_cores(case, backend))
+        log(f"--- cluster: {plan.local_cores} cores here + "
+            + ", ".join(f"{h.slots} on {h.name}" for h in cluster.active_hosts()))
+    else:
+        plan = parallel or ParallelPlan(resolve_cores(case, backend))
+    nodes = getattr(plan, "sync", None) is not None  # other computers take part
     if plan.parallel:
         log(f"--- parallel run on {plan.cores} cores")
     write_case_setup(case, case_dir, cores=plan.cores)
@@ -589,6 +603,10 @@ def run_case(
         launches["stop_file"] = f"airconstructStop{int(time.time())}_{launches['n']}"
         write_stop_request(case_dir, launches["stop_file"] if plan.parallel and
                            monitor_state["on"] else None)
+        if nodes:  # the nodes need this launch's system/ (and the whole case once)
+            if not step(plan.sync(full=not launches.get("synced")), "cluster", mode="a"):
+                return False
+            launches["synced"] = True
         try:
             return step(solve, SOLVER_APP, watch, mode="a")
         finally:
@@ -674,12 +692,16 @@ def run_case(
         return True, False
 
     ok, converged = solve_phases()
+    if nodes and launches.get("synced") and not step(plan.gather(), "cluster", mode="a"):
+        ok = False  # the nodes' part of the latest iteration is missing
     if plan.parallel:
         n_proc, proc_latest, root_latest = decomposed_state(case_dir)
         # gather the latest iteration even after a failure: what was computed stays
         # readable (results, recovery) and the run can resume on any number of cores
         if n_proc and proc_latest > root_latest and not step(plan.reconstruct(), "reconstructPar"):
             return result(False)
+    if nodes and ok:
+        step(plan.clean(), "cluster", mode="a")
     if not ok:
         return result(False)
     if converged:
