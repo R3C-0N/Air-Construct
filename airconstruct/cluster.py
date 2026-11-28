@@ -33,6 +33,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -381,6 +382,8 @@ class HostCheck:
     message: str  # one line, in French, for the interface
     details: dict = field(default_factory=dict)
     cores: int | None = None  # cores the node reports
+    #: OpenFOAM is missing on the node or is another version: install_openfoam can fix it
+    installable: bool = False
 
 
 def parse_check(text: str, host: Host) -> HostCheck:
@@ -411,11 +414,14 @@ def parse_check(text: str, host: Host) -> HostCheck:
     except ValueError:
         pass
     problems = []
+    lv, nv = info.get("local_version", ""), info.get("node_version", "")
+    installable = False
     if not info.get("node_solver"):
         problems.append("OpenFOAM (chtMultiRegionSimpleFoam) introuvable")
-    lv, nv = info.get("local_version", ""), info.get("node_version", "")
-    if lv and nv and lv != nv:
+        installable = True
+    elif lv and nv and lv != nv:
         problems.append(f"OpenFOAM {nv} au lieu de {lv} sur cet ordinateur")
+        installable = True
     lm, nm = info.get("local_mpi", ""), info.get("node_mpi", "")
     if not nm:
         problems.append("Open MPI (mpirun) introuvable")
@@ -427,7 +433,7 @@ def parse_check(text: str, host: Host) -> HostCheck:
         problems.append(f"{host.slots} cœurs demandés, la machine en a {cores}")
     name = info.get("node_host", host.address)
     if problems:
-        return HostCheck(False, f"{name} : " + " ; ".join(problems), info, cores)
+        return HostCheck(False, f"{name} : " + " ; ".join(problems), info, cores, installable)
     return HostCheck(True, f"{name} prête : OpenFOAM {nv or '?'}, {cores or '?'} cœurs", info,
                      cores)
 
@@ -508,6 +514,128 @@ def master_info(backend=None) -> MasterInfo:
     return info
 
 
+# --------------------------------------------------------------------------- install
+
+
+def openfoam_package(version: str = "") -> tuple[str, str]:
+    """(apt package, etc/bashrc) of the openfoam.com release `version` ("v2406"), the
+    one this computer runs; the version Air-Construct installs when unknown."""
+    from .foam_setup import OPENFOAM_PACKAGE
+
+    m = re.fullmatch(r"v?(\d{4})", (version or "").strip())
+    num = m.group(1) if m else re.search(r"\d{4}", OPENFOAM_PACKAGE).group(0)
+    return f"openfoam{num}-default", f"/usr/lib/openfoam/openfoam{num}/etc/bashrc"
+
+
+def install_script(version: str = "") -> str:
+    """The script the local installation runs (foam_setup.INSTALL_SCRIPT), for the
+    openfoam.com release `version`. Also installs Open MPI's tools explicitly."""
+    from .foam_setup import INSTALL_SCRIPT, OPENFOAM_PACKAGE
+
+    package, _ = openfoam_package(version)
+    return INSTALL_SCRIPT.replace(OPENFOAM_PACKAGE, package).replace(
+        f"apt-get install -y {package}\n", f"apt-get install -y {package} openmpi-bin\n")
+
+
+# $1 ssh config, $2 address, $3 base64 of the install script. stdin: the node's sudo
+# password (one line, possibly empty). Runs the script as root on the node.
+REMOTE_INSTALL_SCRIPT = (
+    "# airconstruct-cluster-install\n" + _PROLOGUE +
+    'h="$1"; s="$2"; '
+    'node "$h" "if [ \\$(id -u) = 0 ]; then bash -c \\"\\$(echo $s | base64 -d)\\"; '
+    'else sudo -S -p \'\' bash -c \\"\\$(echo $s | base64 -d)\\"; fi" 2>&1'
+)
+
+#: progress markers of foam_setup.INSTALL_SCRIPT -> fraction done
+INSTALL_MARKERS = {"step 1/4": 0.05, "step 2/4": 0.15, "step 3/4": 0.25, "step 4/4": 0.35,
+                   "done": 1.0}
+
+
+@dataclass
+class InstallResult:
+    ok: bool
+    message: str  # in French, for the interface
+    foam_bashrc: str = ""  # bashrc to use on the node (set it on the Host)
+
+
+def stream_script(backend, argv: list[str], stdin_text: str,
+                  on_line: Callable[[str], None] | None = None) -> int:
+    """Run a standalone command through the backend, feeding stdin_text (never logged)
+    and streaming its output lines."""
+    if hasattr(backend, "_base"):  # WslBackend
+        cmd, env = backend._base() + argv, backend._env()
+        flags = backend._flags()
+    else:
+        cmd = backend._argv(argv) if hasattr(backend, "_argv") else argv
+        env, flags = None, 0
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env, creationflags=flags)
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        proc.stdin.write(stdin_text.encode())
+        proc.stdin.close()
+    except OSError:
+        pass
+    for raw in proc.stdout:
+        if on_line:
+            on_line(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+    return proc.wait()
+
+
+def install_openfoam(host: Host, password: str = "", version: str = "", backend=None,
+                     on_line: Callable[[str], None] | None = None,
+                     on_progress: Callable[[float], None] | None = None) -> InstallResult:
+    """Install on `host`, over SSH, the OpenFOAM release this computer runs (`version`,
+    e.g. "v2406"), the way Air-Construct installs it locally (openfoam.com apt
+    repository). Needs a Debian/Ubuntu node (or Ubuntu in WSL) and the sudo password of
+    the SSH user (empty if sudo needs none, or if the user is root). The password goes
+    to sudo through stdin only."""
+    import base64
+
+    problem = host.problem()
+    if problem:
+        return InstallResult(False, problem)
+    if backend is None:
+        from .runner import detect_backend
+
+        backend = detect_backend()
+    package, bashrc = openfoam_package(version)
+    script = base64.b64encode(install_script(version).encode()).decode()
+    cfg = ClusterConfig(enabled=True, hosts=[Host(**{**asdict(host), "enabled": True})])
+    tail: list[str] = []
+
+    def line(text: str) -> None:
+        tail.append(text)
+        del tail[:-8]
+        for marker, frac in INSTALL_MARKERS.items():
+            if f"airconstruct: {marker}" in text and on_progress:
+                on_progress(frac)
+        if on_line:
+            on_line(text)
+
+    try:
+        code = stream_script(backend, ["bash", "-c", REMOTE_INSTALL_SCRIPT,
+                                       "airconstruct-cluster-install", cfg.ssh_config(),
+                                       host.address, script], password + "\n", line)
+    except Exception as e:  # noqa: BLE001 - shown to the user
+        return InstallResult(False, f"installation impossible : {e}")
+    text = "\n".join(tail)
+    if code == 0:
+        return InstallResult(True, f"OpenFOAM installé ({package})", bashrc)
+    if re.search(r"incorrect password|Sorry, try again|no password was provided|"
+                 r"a password is required|not in the sudoers", text):
+        why = ("mot de passe sudo refusé (ou cet utilisateur n'a pas le droit "
+               "d'utiliser sudo)")
+    elif code == 3 or "apt-get not found" in text:
+        why = "cette machine n'utilise pas apt-get (Debian ou Ubuntu nécessaire)"
+    elif re.search(r"Permission denied|Connection refused|timed out|No route", text):
+        why = "connexion SSH impossible, testez d'abord la machine"
+    else:
+        last = next((t for t in reversed(tail) if t.strip()), "")
+        why = f"échec (code {code})" + (f" : {last}" if last else "")
+    return InstallResult(False, f"Installation d'OpenFOAM : {why}")
+
+
 def authorize_command(public_key: str) -> str:
     """Command to run on a node to let this computer in."""
     return ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo " + shlex.quote(public_key)
@@ -517,9 +645,10 @@ def authorize_command(public_key: str) -> str:
 NODE_SETUP_GUIDE = """\
 Préparer un ordinateur qui aide aux calculs (à faire une fois par machine)
 
-1. Installer la même version d'OpenFOAM que sur cet ordinateur (Linux, ou Ubuntu dans
-   WSL2 sous Windows) et Open MPI. Le plus simple : installer Air-Construct dessus et
-   laisser l'installation automatique d'OpenFOAM se faire.
+1. Linux : Ubuntu ou Debian (sous Windows : Ubuntu dans WSL2). OpenFOAM peut être
+   installé depuis cette fenêtre : une fois la machine ajoutée et testée, « Installer
+   OpenFOAM » y installe la même version que sur cet ordinateur (il faut le mot de
+   passe Linux de l'utilisateur, pour sudo).
 
 2. Installer le serveur SSH (dans Ubuntu / WSL) :
        sudo apt-get install -y openssh-server

@@ -40,10 +40,13 @@ from ....cluster import (
     ClusterConfig,
     Host,
     HostCheck,
+    InstallResult,
     MasterInfo,
     authorize_command,
     check_host,
+    install_openfoam,
     master_info,
+    openfoam_package,
 )
 from ...theme import set_prop
 
@@ -52,6 +55,10 @@ C_ON, C_LABEL, C_ADDR, C_USER, C_PORT, C_SLOTS, C_STATE = range(len(COLUMNS))
 
 CheckFn = Callable[[Host, ClusterConfig], HostCheck]
 MasterFn = Callable[[], MasterInfo]
+#: install_openfoam(host, password, version, on_progress=...) -> InstallResult
+InstallFn = Callable[..., InstallResult]
+#: asks the sudo password of a node; None = cancelled
+AskPasswordFn = Callable[[Host, str], "str | None"]
 
 
 def summary(config: ClusterConfig) -> str:
@@ -69,6 +76,8 @@ class _Relay(QObject):
 
     checked = Signal(int, object)  # row, HostCheck
     master = Signal(object)  # MasterInfo
+    install_progress = Signal(int, float)  # row, fraction
+    installed = Signal(int, object)  # row, InstallResult
 
 
 class ClusterDialog(QDialog):
@@ -76,7 +85,8 @@ class ClusterDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None, path: Path | None = None,
                  check_fn: CheckFn | None = None, master_fn: MasterFn | None = None,
-                 local_cores: int | None = None) -> None:
+                 local_cores: int | None = None, install_fn: InstallFn | None = None,
+                 ask_password: AskPasswordFn | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Autres ordinateurs")
         self.setMinimumWidth(760)
@@ -84,12 +94,17 @@ class ClusterDialog(QDialog):
         self.config = ClusterConfig.load(path)
         self._check_fn: CheckFn = check_fn or (lambda h, c: check_host(h, config=c))
         self._master_fn: MasterFn = master_fn or master_info
+        self._install_fn: InstallFn = install_fn or install_openfoam
+        self._ask_password: AskPasswordFn = ask_password or self._password_prompt
+        self.installing: set[int] = set()
         self.local_cores = local_cores
         self.master: MasterInfo | None = None
         self.checks: dict[int, HostCheck] = {}
         self._relay = _Relay(self)
         self._relay.checked.connect(self._on_checked)
         self._relay.master.connect(self._on_master)
+        self._relay.install_progress.connect(self._on_install_progress)
+        self._relay.installed.connect(self._on_installed)
         self._threads: list[threading.Thread] = []
         self._syncing = False
 
@@ -125,8 +140,13 @@ class ClusterDialog(QDialog):
         self.remove_button = QPushButton("Retirer")
         self.test_button = QPushButton("Tester la sélection")
         self.test_all_button = QPushButton("Tester tout")
+        self.install_button = QPushButton("Installer OpenFOAM")
+        self.install_button.setToolTip("Installer sur la machine sélectionnée la même version "
+                                       "d'OpenFOAM que sur cet ordinateur (par SSH)")
+        self.install_button.setEnabled(False)
         set_prop(self.remove_button, kind="flat")
-        for b in (self.add_button, self.remove_button, self.test_button, self.test_all_button):
+        for b in (self.add_button, self.remove_button, self.test_button, self.test_all_button,
+                  self.install_button):
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
@@ -134,6 +154,8 @@ class ClusterDialog(QDialog):
         self.remove_button.clicked.connect(self.remove_selected)
         self.test_button.clicked.connect(lambda: self.test_rows(self._selected_rows()))
         self.test_all_button.clicked.connect(lambda: self.test_rows(range(self.table.rowCount())))
+        self.install_button.clicked.connect(self.install_selected)
+        self.table.itemSelectionChanged.connect(self._update_install_button)
 
         self.total = QLabel()
         set_prop(self.total, role="muted")
@@ -267,6 +289,7 @@ class ClusterDialog(QDialog):
             self.table.removeRow(r)
         self.checks.clear()
         self._update_summary()
+        self._update_install_button()
 
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if self._syncing or item.column() == C_STATE:
@@ -274,6 +297,7 @@ class ClusterDialog(QDialog):
         self.checks.pop(item.row(), None)
         self._set_state(item.row(), "non testé", "")
         self._update_summary()
+        self._update_install_button()
 
     def _set_state(self, r: int, text: str, tone: str) -> None:
         it = self.table.item(r, C_STATE)
@@ -344,6 +368,84 @@ class ClusterDialog(QDialog):
                 self._syncing = True
                 label.setText(res.details["node_host"])
                 self._syncing = False
+        if not res.ok and res.installable:
+            self._set_state(r, "✗ " + res.message + " → « Installer OpenFOAM »", "error")
+        self._update_install_button()
+
+    # -- OpenFOAM installation on a node
+
+    def local_version(self) -> str:
+        """OpenFOAM version of this computer, as the tests saw it ("" if unknown)."""
+        for c in self.checks.values():
+            v = c.details.get("local_version")
+            if v:
+                return v
+        return ""
+
+    def installable_rows(self) -> list[int]:
+        return [r for r in self._selected_rows()
+                if r in self.checks and self.checks[r].installable and r not in self.installing]
+
+    def _update_install_button(self) -> None:
+        self.install_button.setEnabled(bool(self.installable_rows()))
+
+    def _password_prompt(self, host: Host, version: str) -> str | None:
+        from PySide6.QtWidgets import QInputDialog, QLineEdit
+
+        who = f"{host.user}@{host.address}" if host.user else host.address
+        text, ok = QInputDialog.getText(
+            self, "Installer OpenFOAM",
+            f"OpenFOAM {version} va être installé sur {host.name}, comme sur cet "
+            "ordinateur (dépôt openfoam.com, quelques minutes, environ 1 Go).\n\n"
+            f"Mot de passe Linux de {who} (pour sudo). Laissez vide si sudo n'en demande "
+            "pas. Il n'est pas enregistré.", QLineEdit.EchoMode.Password)
+        return text if ok else None
+
+    def install_selected(self) -> None:
+        for r in self.installable_rows():
+            self.install_row(r)
+
+    def install_row(self, r: int) -> bool:
+        host = self.host(r)
+        version = self.local_version()
+        shown = version or openfoam_package()[0]
+        password = self._ask_password(host, shown)
+        if password is None:
+            return False
+        self.installing.add(r)
+        self._update_install_button()
+        self._set_state(r, "installation d'OpenFOAM… 0 %", "busy")
+
+        def work() -> None:
+            try:
+                res = self._install_fn(
+                    host, password, version,
+                    on_progress=lambda f: self._relay.install_progress.emit(r, f))
+            except Exception as e:  # noqa: BLE001
+                res = InstallResult(False, f"installation impossible : {e}")
+            self._relay.installed.emit(r, res)
+
+        self._start(work)
+        return True
+
+    def _on_install_progress(self, r: int, frac: float) -> None:
+        if r in self.installing:
+            self._set_state(r, f"installation d'OpenFOAM… {round(100 * frac)} %", "busy")
+
+    def _on_installed(self, r: int, res: InstallResult) -> None:
+        self.installing.discard(r)
+        if r >= self.table.rowCount():
+            return
+        if not res.ok:
+            self._set_state(r, "✗ " + res.message, "error")
+            self._update_install_button()
+            return
+        state = self.table.item(r, C_STATE)
+        if state is not None and res.foam_bashrc:
+            state.setData(Qt.ItemDataRole.UserRole, res.foam_bashrc)
+        self.checks.pop(r, None)
+        self._set_state(r, res.message + ", nouveau test…", "busy")
+        self.test_rows([r])
 
     def _on_master(self, info: MasterInfo) -> None:
         self.master = info

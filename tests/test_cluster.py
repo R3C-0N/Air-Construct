@@ -20,6 +20,9 @@ from airconstruct.cluster import (
     HostCheck,
     authorize_command,
     check_host,
+    install_openfoam,
+    install_script,
+    openfoam_package,
     parse_check,
 )
 from airconstruct.runner import LocalBackend, run_case
@@ -37,6 +40,29 @@ h="$1"; shift
 if [ -n "$FAKE_SSH_FAIL" ]; then echo "$FAKE_SSH_FAIL" >&2; exit 255; fi
 mkdir -p "$FAKE_NODES/$h"
 HOME="$FAKE_NODES/$h" exec bash -c "$*"
+"""
+
+FAKE_SUDO = r"""#!/usr/bin/env bash
+# fake sudo -S -p '' cmd...: checks the password read on stdin
+[ "$1" = "-S" ] || exit 9
+shift 3
+read -r pw
+if [ "$pw" != "$FAKE_SUDO_PW" ]; then echo "sudo: 1 incorrect password attempt" >&2; exit 1; fi
+echo "sudo ok"
+exec "$@"
+"""
+
+FAKE_ID = r"""#!/usr/bin/env bash
+# nodes log in as an ordinary user, even when the tests run as root
+if [ "$1" = "-u" ]; then echo 1000; else exec /usr/bin/id "$@"; fi
+"""
+
+FAKE_APT = r"""#!/usr/bin/env bash
+echo "apt-get $*" >> "$HOME/apt.log"
+"""
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+echo 'echo repository added'
 """
 
 FAKE_MPIRUN = r"""#!/usr/bin/env bash
@@ -58,6 +84,11 @@ def net(tmp_path, monkeypatch):
         d.mkdir()
     _exe(bin_dir / "ssh", FAKE_SSH)
     _exe(bin_dir / "mpirun", FAKE_MPIRUN)
+    _exe(bin_dir / "sudo", FAKE_SUDO)
+    _exe(bin_dir / "apt-get", FAKE_APT)
+    _exe(bin_dir / "curl", FAKE_CURL)
+    _exe(bin_dir / "id", FAKE_ID)
+    monkeypatch.setenv("FAKE_SUDO_PW", "secret")
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_NODES", str(nodes))
     monkeypatch.setenv("HOME", str(home))
@@ -304,3 +335,44 @@ def test_inactive_cluster_changes_nothing(tmp_path):
     backend = ClusterSolver()
     assert run_case(case, tmp_path, backend, cluster=ClusterConfig()).success
     assert not any(c[:2] == ["bash", "-c"] for c in backend.commands)
+
+
+# --------------------------------------------------------------------------- install
+
+
+def test_openfoam_package_follows_the_local_version():
+    assert openfoam_package("v2312") == ("openfoam2312-default",
+                                         "/usr/lib/openfoam/openfoam2312/etc/bashrc")
+    assert openfoam_package("")[0] == "openfoam2406-default"
+    script = install_script("v2312")
+    assert "apt-get install -y openfoam2312-default openmpi-bin" in script
+    assert "2406" not in script
+
+
+def test_install_openfoam_on_a_node_with_sudo(net):
+    lines, progress = [], []
+    res = install_openfoam(Host(address="10.0.0.7", user="mat"), "secret", "v2312",
+                           LocalBackend(bashrc=""), lines.append, progress.append)
+    assert res.ok, lines
+    assert res.foam_bashrc == "/usr/lib/openfoam/openfoam2312/etc/bashrc"
+    assert progress[-1] == 1.0 and progress == sorted(progress)
+    apt = (net / "10.0.0.7" / "apt.log").read_text()
+    assert "install -y openfoam2312-default openmpi-bin" in apt
+    assert "secret" not in "\n".join(lines)  # the password is never echoed
+    assert "secret" not in (net / "ssh.log").read_text()
+
+
+def test_install_openfoam_wrong_password(net):
+    res = install_openfoam(Host(address="10.0.0.7"), "nope", "v2406", LocalBackend(bashrc=""))
+    assert not res.ok and "mot de passe sudo refusé" in res.message
+    assert not (net / "10.0.0.7" / "apt.log").exists()
+
+
+def test_missing_or_other_openfoam_is_installable():
+    base = ("local_version=v2406\nlocal_mpi=mpirun (Open MPI) 4.1.6\nssh=ok\nnode_cores=8\n"
+            "node_mpi=mpirun (Open MPI) 4.1.6\nnode_writable=1\n")
+    assert parse_check(base, Host(address="a")).installable
+    other = base + "node_version=v2312\nnode_solver=/x\n"
+    assert parse_check(other, Host(address="a")).installable
+    same = base + "node_version=v2406\nnode_solver=/x\n"
+    assert not parse_check(same, Host(address="a")).installable

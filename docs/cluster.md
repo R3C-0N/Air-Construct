@@ -31,7 +31,12 @@ Same OpenFOAM version (openfoam.com) and Open MPI major.minor as the master, an 
 server reachable without password, and (Windows) WSL in mirrored networking mode with
 the SSH port and MPI ports (`port_min` .. `port_min + 199`, default 50000-50199) open in
 the Hyper-V firewall. The master must be reachable the same way. The dialog's *Tester*
-checks SSH, OpenFOAM and MPI versions, core count and write access; its guide
+checks SSH, OpenFOAM and MPI versions, core count and write access. When OpenFOAM is
+missing or another version, *Installer OpenFOAM* runs the local installation script
+(`foam_setup.INSTALL_SCRIPT`, same openfoam.com release as the master, plus
+`openmpi-bin`) on the node over SSH, as root through `sudo -S` (the password asked in
+the dialog goes through stdin only, never stored), then sets the node's bashrc and
+tests it again (`cluster.install_openfoam`). Its guide
 (`cluster.NODE_SETUP_GUIDE`) gives the commands.
 
 Wired Ethernet is strongly recommended: MPI exchanges at every iteration, and over
