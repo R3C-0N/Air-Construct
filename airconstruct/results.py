@@ -297,7 +297,7 @@ def load_regions(case_dir: Path, time: float | None = None) -> dict:
     """Return {region_name: pyvista.UnstructuredGrid} for the latest time
     (or the stored time closest to `time`)."""
     _, blocks = _read_blocks(case_dir, time)
-    return {reg: b["internal"] for reg, b in blocks.items()}
+    return regions_of(blocks)
 
 
 def load_patches(case_dir: Path, region: str = "air", time: float | None = None) -> dict:
@@ -469,6 +469,24 @@ def wall_heat_loss(case: Case, blocks: dict) -> float:
 
 def summarize(case: Case, case_dir: Path, time: float | None = None) -> Summary:
     t, blocks = _read_blocks(case_dir, time)
+    return summarize_blocks(case, case_dir, t, blocks)
+
+
+def summarize_and_load(case: Case, case_dir: Path,
+                       time: float | None = None) -> tuple[Summary, dict]:
+    """:func:`summarize` and :func:`load_regions` from a single read of the mesh (the
+    read is the slow part: reading it twice doubled the time and the memory)."""
+    t, blocks = _read_blocks(case_dir, time)
+    return summarize_blocks(case, case_dir, t, blocks), regions_of(blocks)
+
+
+def regions_of(blocks: dict) -> dict:
+    """{region: internal grid} of :func:`_read_blocks`' blocks."""
+    return {reg: b["internal"] for reg, b in blocks.items()}
+
+
+def summarize_blocks(case: Case, case_dir: Path, t: float, blocks: dict) -> Summary:
+    """:func:`summarize` of blocks already read by :func:`_read_blocks` at time ``t``."""
     warnings: list[str] = []
     if "air" not in blocks:
         raise ValueError(f"no 'air' region in {case_dir} (found {sorted(blocks)})")

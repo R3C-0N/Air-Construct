@@ -22,12 +22,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from ..case import Case
 from .worker import RunOutcome, RunWorker
 
 LOCK_REASON = "Le modèle est verrouillé pendant le calcul : arrêtez-le pour le modifier."
+
+#: log lines kept on the controller (the whole log is in the run directory); the
+#: Simulation tab shows 5000 of them
+LOG_KEEP = 20000
+#: the worker's queued log lines are drained this often [ms] (one widget update each)
+LOG_FLUSH_MS = 150
 
 #: solver phases, in order, as logged by runner.run_case ("--- phase <key>: ...") and
 #: tagged on monitor.Progress.phase; plus "mesh" before and "post" after the solver
@@ -154,7 +160,11 @@ class RunController(QObject):
         self.progress_max = 100
         self.progress_text = "Prêt"
         self.last_residuals: dict = {}
-        self.log_lines: list[str] = []  # whole log of the current run
+        self.log_lines: list[str] = []  # last LOG_KEEP lines of the current run's log
+        self._log_timer = QTimer(self)
+        self._log_timer.setSingleShot(True)
+        self._log_timer.setInterval(LOG_FLUSH_MS)
+        self._log_timer.timeout.connect(self._drain_log)
         self.history: list = []  # monitor.Progress of the current run, one per iteration
         self.phase = ""  # key of PHASE_KEYS ("" before the start)
         self.started_at: float | None = None  # time.monotonic() of the start
@@ -280,11 +290,12 @@ class RunController(QObject):
                                 else None, resume=resume)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
-        self.worker.log.connect(self._on_log)
-        self.worker.residual.connect(self._on_residual)
-        self.worker.snapshot.connect(self._on_snapshot)
-        self.worker.stage.connect(lambda s: self._on_stage(self.STAGES.get(s, s)))
-        self.worker.finished.connect(self._on_finished)
+        self.worker.log_ready.connect(self._on_log_ready)
+        # bound methods (not lambdas): delivered in the GUI thread
+        self.worker.residual.connect(self._worker_residual)
+        self.worker.snapshot.connect(self._worker_snapshot)
+        self.worker.stage.connect(self._worker_stage)
+        self.worker.finished.connect(self._worker_finished)
         self.worker.finished.connect(self.thread.quit)
         self.thread.finished.connect(self._on_thread_done)
         self.thread.start()
@@ -300,6 +311,12 @@ class RunController(QObject):
             self._user_stop = True
             self.worker.request_stop()
             self._set_progress(text="Arrêt en cours…")
+
+    def abort(self) -> None:
+        """Stop the run and any post-processing child at once (the window closes)."""
+        if self.worker is not None:
+            self._user_stop = True
+            self.worker.abort()
 
     def wait(self, ms: int = 10000) -> None:
         if self.thread is not None:
@@ -360,9 +377,47 @@ class RunController(QObject):
         return True
 
     # ------------------------------------------------------------------ worker events
+    def _on_log_ready(self) -> None:
+        if not self._log_timer.isActive():
+            self._log_timer.start()
+
+    def _drain_log(self) -> None:
+        """Handle the log lines the worker queued: one ``log`` signal (one widget
+        update) for all of them, not one per line."""
+        self._log_timer.stop()
+        lines = self.worker.take_log() if self.worker is not None else []
+        if lines:
+            self._on_lines(lines)
+
+    # the log lines queued before a worker event are handled first: the order holds
+    def _worker_residual(self, iteration: int, residuals: dict) -> None:
+        self._drain_log()
+        self._on_residual(iteration, residuals)
+
+    def _worker_snapshot(self, p) -> None:
+        self._drain_log()
+        self._on_snapshot(p)
+
+    def _worker_stage(self, stage: str) -> None:
+        self._drain_log()
+        self._on_stage(self.STAGES.get(stage, stage))
+
+    def _worker_finished(self, outcome: RunOutcome) -> None:
+        self._drain_log()
+        self._on_finished(outcome)
+
     def _on_log(self, line: str) -> None:
-        self.log_lines.append(line)
-        self.log.emit(line)
+        self._on_lines([line])
+
+    def _on_lines(self, lines: list[str]) -> None:
+        for line in lines:
+            self._parse_line(line)
+        self.log_lines.extend(lines)
+        if len(self.log_lines) > LOG_KEEP * 1.5:
+            del self.log_lines[:-LOG_KEEP]
+        self.log.emit("\n".join(lines))
+
+    def _parse_line(self, line: str) -> None:
         if line.startswith("--- phase "):
             name = line[len("--- phase "):].split(":")[0].strip()
             self.phase = name
@@ -418,6 +473,8 @@ class RunController(QObject):
 
     def _on_finished(self, outcome: RunOutcome) -> None:
         self.ended_at = time.monotonic()
+        for msg in outcome.load_fields():  # the grids, read here in the GUI thread
+            self._on_log(msg)
         res = outcome.result
         if res is not None and getattr(res, "iterations", 0) and \
                 res.iterations != self.iteration and self.history and \
