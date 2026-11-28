@@ -349,7 +349,11 @@ RANK_WRAPPER = (
     'if [ -z "$b" ] && ! command -v "$0" >/dev/null 2>&1; then '
     "b=$(ls -d /usr/lib/openfoam/openfoam*/etc/bashrc /opt/openfoam*/etc/bashrc "
     '"$HOME"/OpenFOAM/OpenFOAM-v*/etc/bashrc 2>/dev/null | sort -V | tail -n 1); fi; '
-    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; fi; exec "$0" "$@"'
+    # sourced from a function called without arguments: OpenFOAM's bashrc reads its
+    # arguments as settings and sources those that are files, so with the script's own
+    # ("$1" = this bashrc) it sources itself until the shell dies
+    '_foamsrc() { . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; }; '
+    '[ -z "$b" ] || _foamsrc; exec "$0" "$@"'
 )
 
 # $1 number of mpirun options N, $2..$N+1 the options, then the solver argv.
@@ -417,7 +421,11 @@ _PROBE = (
     '"$HOME"/OpenFOAM/OpenFOAM-v*/etc/bashrc 2>/dev/null | sort -V | tail -n 1); fi; '
     'echo "bashrc=$b"; '
     # </dev/null: OpenFOAM's bashrc must not read the caller's stdin
-    'if [ -n "$b" ]; then . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; fi; '
+    # sourced from a function called without arguments: OpenFOAM's bashrc reads its
+    # arguments as settings and sources those that are files, so with the script's own
+    # ("$1" = this bashrc) it sources itself until the shell dies
+    '_foamsrc() { . "${b/#\\~/$HOME}" >/dev/null 2>&1 </dev/null; }; '
+    '[ -z "$b" ] || _foamsrc; '
     'echo "sourced=1"; '
     'echo "version=${WM_PROJECT_VERSION:-}"; '
     'echo "solver=$(command -v chtMultiRegionSimpleFoam)"; '
