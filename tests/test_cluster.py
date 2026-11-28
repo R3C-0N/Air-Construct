@@ -480,6 +480,44 @@ def test_host_check_when_the_openfoam_bashrc_ends_the_shell(net):
     assert "OpenFOAM-v2406/etc/bashrc" in res.message
 
 
+# Like OpenFOAM's etc/bashrc: its arguments are settings, and one that is a file gets
+# sourced, so given its own path it sources itself until the shell dies.
+_ARGS_BASHRC = ('for a in "$@"; do [ -f "$a" ] && exit 1; done\n'
+                "export WM_PROJECT_VERSION=v2406\n")
+
+
+def test_host_check_with_a_bashrc_set_on_the_host(net):
+    """Mat's test failed with "le shell s'est arrêté" although sourcing the bashrc by hand
+    worked: the probe sourced it with the probe's own arguments (its path)."""
+    home = net / "10.0.0.11"
+    etc = home / "OpenFOAM" / "OpenFOAM-v2406" / "etc"
+    bin_dir = home / "OpenFOAM" / "bin"
+    etc.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+    _exe(bin_dir / "chtMultiRegionSimpleFoam", "#!/bin/sh\n")
+    (etc / "bashrc").write_text(_ARGS_BASHRC + f'export PATH="{bin_dir}:$PATH"\n')
+    host = Host(address="10.0.0.11", slots=1, foam_bashrc=str(etc / "bashrc"))
+    res = check_host(host, LocalBackend(bashrc=""))
+    assert res.details.get("node_version") == "v2406", res.details
+    assert res.ok, res.message
+
+
+def test_rank_wrapper_does_not_pass_its_arguments_to_the_bashrc(tmp_path, net):
+    from airconstruct.cluster import RANK_WRAPPER
+
+    node_home = net / "n2"
+    rc = node_home / "foam" / "bashrc"
+    rc.parent.mkdir(parents=True)
+    rc.write_text(_ARGS_BASHRC)
+    (node_home / NODE_ROOT).mkdir(parents=True)
+    (node_home / NODE_ROOT / "foam_bashrc").write_text(str(rc))
+    out = subprocess.run(["bash", "-c", RANK_WRAPPER, "bash", "-c",
+                          'echo "$WM_PROJECT_VERSION"', str(rc)],
+                         capture_output=True, text=True, env={**os.environ, "HOME": str(node_home)},
+                         check=False)
+    assert out.stdout.strip() == "v2406"
+
+
 @pytest.mark.skipif(shutil.which("fish") is None, reason="needs fish")
 def test_nodes_whose_login_shell_is_fish(tmp_path, net, monkeypatch):
     """SSH runs commands with the user's login shell: fish does not parse sh syntax
