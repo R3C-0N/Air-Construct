@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,11 @@ from airconstruct.cluster import (
 )
 from airconstruct.runner import LocalBackend, run_case
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("tar") is None,
-                                reason="needs bash and tar")
+# The scripts run in Linux (on Windows: inside WSL, through WslBackend). The fake ssh,
+# sudo and mpirun below are bash scripts on PATH; on Windows "bash" is WSL's launcher,
+# which cannot run them, so the tests that run the scripts (fixture `net`) need a POSIX
+# host. The others run everywhere.
+POSIX = not sys.platform.startswith("win") and bool(shutil.which("bash") and shutil.which("tar"))
 
 FAKE_SSH = r"""#!/usr/bin/env bash
 # fake ssh: ssh [-F cfg] [-o x] [-p n] host cmd... -> run cmd with HOME=$FAKE_NODES/host
@@ -79,6 +83,8 @@ def _exe(path: Path, text: str) -> None:
 @pytest.fixture
 def net(tmp_path, monkeypatch):
     """Fake ssh/mpirun on PATH; returns the directory holding the nodes' homes."""
+    if not POSIX:
+        pytest.skip("runs the cluster's bash scripts: needs a POSIX host with bash and tar")
     bin_dir, nodes, home = tmp_path / "bin", tmp_path / "nodes", tmp_path / "master"
     for d in (bin_dir, nodes, home):
         d.mkdir()
