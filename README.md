@@ -98,6 +98,16 @@ The partitioned fluid/solid coupling makes solid temperatures converge slowly, s
 Solid temperatures start from an instant lumped estimate (`thermal_estimate.py`).
 Phases end cleanly through SIGUSR1 (`-opt-switch stopAtWriteNowSignal=10`).
 
+**Parallel runs.** `solver.cores` sets the number of solver processes; `0` (the default,
+"Auto" in the app) uses every physical core of the machine running OpenFOAM (the WSL
+side on Windows), at most one per 15,000 cells. Every region is split with
+`decomposePar -allRegions` along the axes of the structured grid (`hierarchical`, so no
+scotch library is needed), solved with `mpirun -np N ... -parallel`, and the latest
+iteration is gathered with `reconstructPar` when the solver ends, also after a stop or a
+failure. In parallel, phases end through an `abort` function object watching a stop file
+(a signal reaches the processes at different iterations and can deadlock them).
+`runner.ParallelPlan` holds these commands; a multi-machine run replaces its launcher.
+
 Precision levels 1 to 5 set the mesh; `airconstruct check` prints the cell count and a
 run time estimate (`estimate.py`).
 

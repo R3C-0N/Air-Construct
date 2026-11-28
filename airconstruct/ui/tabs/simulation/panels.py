@@ -62,7 +62,12 @@ class SolverCard(Card):
         self.iterations.setGroupSeparatorShown(True)
         self.iterations.setSuffix(" it.")
         self.cores = QSpinBox()
-        self.cores.setRange(1, 256)
+        self.cores.setRange(0, 256)
+        self.cores.setSpecialValueText("Auto")  # 0: runner.resolve_cores
+        self.cores.setToolTip(
+            "Nombre de processus du solveur. Auto : tous les cœurs physiques de la "
+            "machine qui calcule, moins pour un petit maillage (un cœur par "
+            "15 000 mailles au plus).")
         self.turbulence = QComboBox()
         for key, label in TURBULENCE.items():
             self.turbulence.addItem(label, key)
@@ -76,6 +81,20 @@ class SolverCard(Card):
         self._probe_row_label = QLabel("Relevé des sondes")
         form.addRow(self._probe_row_label, self.probe_interval)
         self.body.addLayout(form)
+        cluster_row = QHBoxLayout()
+        cluster_row.setContentsMargins(0, 0, 0, 0)
+        self.cluster_label = QLabel()
+        self.cluster_label.setWordWrap(True)
+        set_prop(self.cluster_label, role="muted")
+        self.cluster_button = QPushButton("Autres ordinateurs…")
+        set_prop(self.cluster_button, kind="flat")
+        self.cluster_button.setToolTip("Répartir le calcul sur d'autres ordinateurs du réseau")
+        self.cluster_button.clicked.connect(self.open_cluster)
+        cluster_row.addWidget(self.cluster_label, 1)
+        cluster_row.addWidget(self.cluster_button)
+        self.body.addLayout(cluster_row)
+        self.cluster_dialog = None
+        self.refresh_cluster()
         self.body.addWidget(self.gravity)
         self.lock_note = QLabel("Modèle, Air et Volume d’air sont verrouillés pendant le calcul.")
         self.lock_note.setWordWrap(True)
@@ -94,6 +113,23 @@ class SolverCard(Card):
         ctx.project.lock_changed.connect(lambda _l: self.sync())
         ctx.expert.changed.connect(lambda _on: self.sync())
         self.sync()
+
+    def refresh_cluster(self, config=None) -> None:
+        from ....cluster import ClusterConfig
+        from .cluster_dialog import summary
+
+        self.cluster_label.setText(summary(config or ClusterConfig.load()))
+
+    def open_cluster(self):
+        """The "Autres ordinateurs" dialog (non-blocking)."""
+        from .cluster_dialog import ClusterDialog
+
+        cores = int((self.ctx.project.get("solver") or {}).get("cores", 1) or 0)
+        dlg = ClusterDialog(self.window(), local_cores=cores or None)
+        dlg.saved.connect(self.refresh_cluster)
+        self.cluster_dialog = dlg
+        dlg.open()
+        return dlg
 
     def _set(self, key: str, value) -> None:
         if self._syncing:
