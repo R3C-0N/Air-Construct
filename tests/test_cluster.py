@@ -45,7 +45,8 @@ if [ -n "$FAKE_SSH_FAIL" ]; then echo "$FAKE_SSH_FAIL" >&2; exit 255; fi
 # Windows' own OpenSSH server (cmd.exe): no POSIX shell behind it
 if [ -n "$FAKE_SSH_WINDOWS" ]; then echo "The system cannot find the path specified."; exit 1; fi
 mkdir -p "$FAKE_NODES/$h"
-HOME="$FAKE_NODES/$h" exec bash -c "$*"
+# the node user's login shell runs the command (FAKE_SSH_SHELL=fish: not a POSIX shell)
+HOME="$FAKE_NODES/$h" exec "${FAKE_SSH_SHELL:-bash}" -c "$*"
 """
 
 FAKE_SUDO = r"""#!/usr/bin/env bash
@@ -110,7 +111,7 @@ def net(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_NODES", str(nodes))
     monkeypatch.setenv("HOME", str(home))
-    for var in ("FAKE_SSH_FAIL", "FAKE_SSH_WINDOWS", "FAKE_SUDO_RS"):
+    for var in ("FAKE_SSH_FAIL", "FAKE_SSH_WINDOWS", "FAKE_SUDO_RS", "FAKE_SSH_SHELL"):
         monkeypatch.delenv(var, raising=False)
     return nodes
 
@@ -260,7 +261,7 @@ def test_solve_runs_mpirun_over_the_hostfile_with_roots(tmp_path, net):
     args = json.loads((net / "mpirun.json").read_text())
     assert args[:6] == ["-np", "3", "--hostfile", ".cluster/hostfile", "--map-by", "slot"]
     i = args.index("plm_rsh_agent")
-    assert args[i + 1] == f"ssh -F {tmp_path}/master/.cache/airconstruct/cluster/ssh_config"
+    assert args[i + 1] == f"{tmp_path}/master/.cache/airconstruct/cluster/ssh-agent"
     assert args[args.index("btl_tcp_if_include") + 1] == "192.168.1.0/24"
     k = args.index("bash")
     assert args[k + 1] == "-c"
@@ -477,3 +478,40 @@ def test_host_check_when_the_openfoam_bashrc_ends_the_shell(net):
     res = check_host(Host(address="10.0.0.10", slots=1), LocalBackend(bashrc=""))
     assert not res.ok and "s'est arrêté en chargeant" in res.message
     assert "OpenFOAM-v2406/etc/bashrc" in res.message
+
+
+@pytest.mark.skipif(shutil.which("fish") is None, reason="needs fish")
+def test_nodes_whose_login_shell_is_fish(tmp_path, net, monkeypatch):
+    """SSH runs commands with the user's login shell: fish does not parse sh syntax
+    (if ...; then, $(...) in old versions). Every remote command must still work."""
+    monkeypatch.setenv("FAKE_SSH_SHELL", "fish")
+    case = _fake_case(tmp_path, 3)
+    cfg = _config(1)
+    code, lines = _run(cfg.sync_argv(2), case)
+    assert code == 0, lines
+    node_case = net / "10.0.0.2" / NODE_ROOT / case.name
+    assert (node_case / "processor2").is_dir()
+    assert _run(cfg.gather_argv(2), case)[0] == 0
+    assert _run(cfg.clean_argv(2), case)[0] == 0 and not node_case.exists()
+    res = check_host(Host(address="10.0.0.5", slots=1), LocalBackend(bashrc=""))
+    assert "node_writable" in res.details and "OpenFOAM" in res.message, res.message
+    lines = []
+    res = install_openfoam(Host(address="10.0.0.7"), "secret", "v2406", LocalBackend(bashrc=""),
+                           lines.append)
+    assert res.ok, lines
+
+
+def test_mpirun_agent_runs_the_daemon_command_in_bash(tmp_path, net, monkeypatch):
+    """mpirun starts its daemons through the generated agent (plm_rsh_agent) with bash
+    syntax; the agent must get it to bash on the node."""
+    from airconstruct.cluster import SSH_AGENT
+
+    if shutil.which("fish"):
+        monkeypatch.setenv("FAKE_SSH_SHELL", "fish")
+    case = _fake_case(tmp_path, 2)
+    assert _run(_config(1).sync_argv(1), case)[0] == 0
+    agent = tmp_path / "master" / SSH_AGENT
+    out = subprocess.run([str(agent), "10.0.0.2", "PATH=/usr/bin:$PATH ; export PATH ;",
+                          "echo", "daemon", "$((1+1))"], capture_output=True, text=True,
+                         check=False)
+    assert out.stdout.strip() == "daemon 2", out.stderr
