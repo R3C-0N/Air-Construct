@@ -48,6 +48,7 @@ from .run import RunController
 from .selection import Selection
 from .statusbar import StatusBar
 from .tabs import TAB_CLASSES, StepTab
+from .tabs.model.library import empty_box
 from .theme import COLORS, apply_theme, ensure_theme, set_prop
 from .units import Units
 from .view import geometry_items
@@ -227,6 +228,7 @@ class MainWindow(QMainWindow):
         self._action("&Ouvrir…", self.open_case, [QKeySequence.StandardKey.Open], m)
         self.recent_menu = m.addMenu("Récents")
         self.recent_menu.aboutToShow.connect(self._fill_recent_menu)
+        self._action("&Accueil…", self.show_welcome, ["Ctrl+Shift+N"], m)
         m.addSeparator()
         self._action("&Enregistrer", self.save_case, [QKeySequence.StandardKey.Save], m)
         self._action("Enregistrer &sous…", self.save_case_as, ["Ctrl+Shift+S"], m)
@@ -553,6 +555,16 @@ class MainWindow(QMainWindow):
             return self.load_case(Path(choice))
         return self.new_case(choice)
 
+    def open_startup_project(self) -> None:
+        """At launch without a file and with the "Accueil" window turned off: reopen the
+        last saved or opened project when it still exists, else an empty box."""
+        recent = self.recent_files()
+        last = Path(recent[0]) if recent else None
+        if (last is not None and last.is_file() and last.suffix.lower() in (".yaml", ".yml")
+                and self.load_case(last)):
+            return
+        self.new_case(empty_box())
+
     def load_case(self, path: Path) -> bool:
         if Path(path).suffix.lower() in cad.SUFFIXES:
             return self.new_project_from_cad(Path(path))
@@ -582,10 +594,109 @@ class MainWindow(QMainWindow):
         name = stem if re.match(r"^[A-Za-z][A-Za-z0-9_-]*$", stem) else "projet_cao"
         return self.new_case(new_project(choice.bodies, name, choice.source, choice.material))
 
-    def open_case(self) -> None:
+    def open_case(self) -> bool:
         path, _ = QFileDialog.getOpenFileName(self, "Ouvrir un cas", "", OPEN_FILTER)
-        if path:
-            self.load_case(Path(path))
+        return bool(path) and self.load_case(Path(path))
+
+    def open_example(self) -> bool:
+        """The bundled example, as a new unsaved project (never written over)."""
+        return self.new_case(default_case())
+
+    # ------------------------------------------------------------------ welcome
+    def show_welcome(self):
+        """The "Accueil" window (startup, Fichier > Accueil). Returns the dialog, or
+        None while a run is going on. ``Quitter`` there closes the application."""
+        from .welcome import WelcomeDialog
+
+        if self.runner.running:
+            self.show_message("Un calcul est en cours : l’accueil est indisponible")
+            return None
+        dlg = WelcomeDialog(self)
+        dlg.finished.connect(lambda _r: dlg.quit_requested and QTimer.singleShot(0, self.close))
+        dlg.open()
+        self.welcome = dlg
+        return dlg
+
+    def check_openfoam(self) -> tuple[bool, str]:
+        sim = self.tabs.get("simulation")
+        check = getattr(sim, "check_backend", None)
+        if check is None:
+            from ..runner import detect_backend
+
+            return detect_backend().available()
+        return check()
+
+    def open_run(self, rec, runs: list | None = None) -> bool:
+        """A finished run of the history: its project (the recent file of the same name
+        when there is one, else the case it ran on), then its results. The fields are
+        read back from its folder when no newer run used that folder."""
+        from .welcome import fields_are_current
+
+        if self.runner.running or not self.confirm_discard():
+            return False
+        try:
+            case = rec.case
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Calcul", f"Impossible de relire ce calcul :\n{exc}")
+            return False
+        dump = case.model_dump(mode="json")
+        path = self._recent_named(case.name)
+        self.confirm_discard, ask = (lambda: True), self.confirm_discard
+        try:
+            opened = self.load_case(path) if path is not None else False
+            if not opened and not self.new_case(dump):
+                return False
+        finally:
+            self.confirm_discard = ask
+        data = self.project.data if self._same_case(self.project.data, dump) else dump
+        self.project.set_results(self._run_outcome(rec, case, fields_are_current(
+            runs or [rec], rec)), case, data)
+        self.goto_tab("results" if "results" in self.tabs else self.tab_order[-1])
+        return True
+
+    def _recent_named(self, name: str) -> Path | None:
+        for f in self.recent_files():
+            p = Path(f)
+            if p.suffix.lower() not in (".yaml", ".yml") or not p.is_file():
+                continue
+            try:
+                if Project.read_file(p).get("name") == name:
+                    return p
+            except Exception:  # noqa: BLE001, S112 - unreadable: try the next one
+                continue
+        return None
+
+    @staticmethod
+    def _same_case(data: dict, dump: dict) -> bool:
+        from .project import physics_part
+
+        try:
+            return Case.model_validate(physics_part(data)).model_dump(mode="json") == dump
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _run_outcome(self, rec, case: Case, read_fields: bool):
+        from ..runner import RunResult
+        from .tabs.results.history import summary_from_dict
+        from .worker import RunOutcome, _default_load_regions, _default_summarize
+
+        case_dir = Path(rec.case_dir) if rec.case_dir else None
+        summary, regions = None, {}
+        if read_fields and case_dir is not None and case_dir.is_dir():
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                summary = (self.runner._summarize_fn or _default_summarize)(case, case_dir)
+                regions = (self.runner._load_fn or _default_load_regions)(case_dir) or {}
+            except Exception:  # noqa: BLE001 - fall back on the saved numbers
+                summary, regions = None, {}
+            finally:
+                QApplication.restoreOverrideCursor()
+        if summary is None:
+            summary = summary_from_dict(rec.summary)
+        result = RunResult(case_dir=case_dir or Path(), success=True,
+                           converged=bool(rec.converged), iterations=int(rec.iterations or 0),
+                           wall_time_s=float(rec.wall_time_s or 0.0), errors=list(rec.errors))
+        return RunOutcome(result=result, summary=summary, regions=regions)
 
     def save_case(self) -> bool:
         if self.project.path is None:
@@ -624,6 +735,10 @@ class MainWindow(QMainWindow):
         p = str(Path(path).resolve())
         files = [p] + [f for f in self.recent_files() if f != p]
         self.settings.setValue("recent_files", files[:MAX_RECENT])
+
+    def remove_recent(self, path: str | Path) -> None:
+        p = str(path)
+        self.settings.setValue("recent_files", [f for f in self.recent_files() if f != p])
 
     def _fill_recent_menu(self) -> None:
         self.recent_menu.clear()
@@ -691,9 +806,18 @@ def main(argv: list[str] | None = None) -> int:
     args = [a for a in argv[1:] if a != RESUME_FLAG]
     case_path = Path(args[0]) if args else None
     win = MainWindow(assistant=True)
+    from .welcome import show_at_startup
+
+    welcome = case_path is None and not setup and show_at_startup(win.settings)
     if case_path is not None:
         win.load_case(case_path)
+    elif welcome:
+        win.new_case(empty_box())  # behind the "Accueil" window
+    else:
+        win.open_startup_project()
     win.show()
+    if welcome:
+        QTimer.singleShot(0, win.show_welcome)
     if setup:  # installer or restart: finish installing WSL2 / OpenFOAM
         QTimer.singleShot(300, win.offer_openfoam_setup)
     return app.exec()

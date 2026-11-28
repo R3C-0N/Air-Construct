@@ -103,7 +103,7 @@ class Template:
         return d
 
 
-def _empty_box() -> dict:
+def empty_box() -> dict:
     return {"name": "nouveau_projet", "enclosure": {"x": 0.2, "y": 0.12, "z": 0.06},
             "ambient_temperature": 25.0, "components": [], "openings": []}
 
@@ -157,7 +157,7 @@ def templates(example: dict) -> list[Template]:
     """The starting points of "Nouveau projet"; ``example`` is the current example
     case (the electronics board)."""
     return [
-        Template("empty", "Boîte vide", "enceinte seule, à remplir", _empty_box()),
+        Template("empty", "Boîte vide", "enceinte seule, à remplir", empty_box()),
         Template("board", "Carte électronique", "l’exemple : carte et cpu", example),
         Template("rack", "Rack 1U", "440 × 44 mm, 2 ventilos", _rack_1u()),
         Template("psu", "Boîtier d’alimentation", "transfo, régulateurs",
