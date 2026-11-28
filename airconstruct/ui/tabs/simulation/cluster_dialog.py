@@ -78,6 +78,7 @@ class _Relay(QObject):
     master = Signal(object)  # MasterInfo
     install_progress = Signal(int, float)  # row, fraction
     installed = Signal(int, object)  # row, InstallResult
+    install_line = Signal(int, str)  # row, one line of the installation's output
 
 
 class ClusterDialog(QDialog):
@@ -105,6 +106,7 @@ class ClusterDialog(QDialog):
         self._relay.master.connect(self._on_master)
         self._relay.install_progress.connect(self._on_install_progress)
         self._relay.installed.connect(self._on_installed)
+        self._relay.install_line.connect(self._on_install_line)
         self._threads: list[threading.Thread] = []
         self._syncing = False
 
@@ -156,6 +158,25 @@ class ClusterDialog(QDialog):
         self.test_all_button.clicked.connect(lambda: self.test_rows(range(self.table.rowCount())))
         self.install_button.clicked.connect(self.install_selected)
         self.table.itemSelectionChanged.connect(self._update_install_button)
+
+        # full text of the last error (the État cell cuts long messages)
+        self.detail = QLabel()
+        self.detail.setWordWrap(True)
+        self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_prop(self.detail, role="pill", tone="danger")
+        self.detail.setVisible(False)
+        lay.addWidget(self.detail)
+        # live output of the OpenFOAM installation on a machine (ssh, sudo, apt-get)
+        self.log_label = QLabel("Journal de l'installation")
+        set_prop(self.log_label, role="muted")
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(5000)
+        self.log.setMinimumHeight(160)
+        self.log.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        for w in (self.log_label, self.log):
+            w.setVisible(False)
+            lay.addWidget(w)
 
         self.total = QLabel()
         set_prop(self.total, role="muted")
@@ -303,6 +324,9 @@ class ClusterDialog(QDialog):
         it = self.table.item(r, C_STATE)
         if it is None:
             return
+        if tone == "error":
+            self.detail.setText(f"{self.host(r).name} : {text.removeprefix('✗ ')}")
+            self.detail.setVisible(True)
         self._syncing = True
         try:
             it.setText(text)
@@ -415,11 +439,16 @@ class ClusterDialog(QDialog):
         self.installing.add(r)
         self._update_install_button()
         self._set_state(r, "installation d'OpenFOAM… 0 %", "busy")
+        self.detail.setVisible(False)
+        self.log_label.setVisible(True)
+        self.log.setVisible(True)
+        self.log.appendPlainText(f"=== Installation d'OpenFOAM {shown} sur {host.name} ===")
 
         def work() -> None:
             try:
                 res = self._install_fn(
                     host, password, version,
+                    on_line=lambda t: self._relay.install_line.emit(r, t),
                     on_progress=lambda f: self._relay.install_progress.emit(r, f))
             except Exception as e:  # noqa: BLE001
                 res = InstallResult(False, f"installation impossible : {e}")
@@ -432,8 +461,12 @@ class ClusterDialog(QDialog):
         if r in self.installing:
             self._set_state(r, f"installation d'OpenFOAM… {round(100 * frac)} %", "busy")
 
+    def _on_install_line(self, _r: int, text: str) -> None:
+        self.log.appendPlainText(text)
+
     def _on_installed(self, r: int, res: InstallResult) -> None:
         self.installing.discard(r)
+        self.log.appendPlainText(("✓ " if res.ok else "✗ ") + res.message)
         if r >= self.table.rowCount():
             return
         if not res.ok:
