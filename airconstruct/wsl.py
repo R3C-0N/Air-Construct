@@ -61,7 +61,7 @@ PROBE_SCRIPT = (
     'if [ -z "$b" ] && ! command -v chtMultiRegionSimpleFoam >/dev/null 2>&1; then '
     "b=$(ls -d /usr/lib/openfoam/openfoam*/etc/bashrc /opt/openfoam*/etc/bashrc "
     '"$HOME"/OpenFOAM/OpenFOAM-v*/etc/bashrc 2>/dev/null | sort -V | tail -n 1); fi; '
-    'if [ -n "$b" ]; then . "$b" >/dev/null 2>&1; fi; '
+    '_foamsrc() { . "$b" >/dev/null 2>&1; }; [ -z "$b" ] || _foamsrc; '
     'echo "bashrc=$b"; echo "version=${WM_PROJECT_VERSION:-}"; '
     'echo "solver=$(command -v chtMultiRegionSimpleFoam)"'
 )
@@ -69,7 +69,9 @@ PROBE_SCRIPT = (
 # $1 case dir, $2 OpenFOAM bashrc ("" if already on PATH), $3 pid file, $4.. argv.
 RUN_SCRIPT = (
     'd="$1"; b="$2"; p="$3"; shift 3; '
-    'if [ -n "$b" ]; then . "$b" >/dev/null 2>&1; fi; '
+    # from a function without arguments: OpenFOAM's bashrc would take the script's
+    # arguments as settings (and source itself when one is its own path)
+    '_foamsrc() { . "$b" >/dev/null 2>&1; }; [ -z "$b" ] || _foamsrc; '
     'cd "$d" || exit 127; echo $$ > "$p"; exec "$@"'
 )
 
