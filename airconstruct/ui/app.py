@@ -18,6 +18,7 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 from pydantic import ValidationError
 from PySide6.QtCore import QSettings, Qt, QTimer
@@ -119,6 +120,17 @@ def _default_write_report(case: Case, case_dir: Path, out_dir: Path, summary=Non
 LOCKED_WHILE_RUNNING = ("model", "air", "volume")
 
 
+def _cleanup_future(f) -> None:
+    """Remove the files of a results read that is no longer wanted."""
+    try:
+        post = f.result()
+    except Exception:  # noqa: BLE001
+        return
+    from ..postproc import cleanup
+
+    cleanup(post)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -163,6 +175,13 @@ class MainWindow(QMainWindow):
             work_dir=lambda: self.work_dir,
         )
         self.confirm_discard: Callable[[], bool] = self._ask_save_changes
+        # results left in the run folder, read back when a project opens
+        self._restorer = None
+        self._restore_token = None
+        self.restore_postprocess_fn: Callable | None = None  # injectable for tests
+        self._restore_timer = QTimer(self)
+        self._restore_timer.setInterval(100)
+        self._restore_timer.timeout.connect(self._poll_restore)
         from .tabs.model.cad_dialog import ask_cad_import
         from .tabs.model.new_project import ask_new_project
 
@@ -537,6 +556,7 @@ class MainWindow(QMainWindow):
         valid yet), default: the example."""
         if self.runner.running or not self.confirm_discard():
             return False
+        self._cancel_restore()
         case = case or default_case()
         self.project.reset(case.model_dump(mode="json") if isinstance(case, Case) else case)
         self.goto_tab(self.tab_order[0])
@@ -577,7 +597,102 @@ class MainWindow(QMainWindow):
             return False
         self._add_recent(Path(path))
         self.goto_tab(self.tab_order[0])
+        self.restore_saved_results()
         return True
+
+    # ------------------------------------------------------------------ saved results
+    def restore_saved_results(self) -> bool:
+        """Show again the results left in the case's run folder (a .yaml holds only the
+        model). A run the history never recorded (the window crashed or froze before
+        the results were shown) is recorded now. Read in the background; True when a
+        run was found."""
+        from . import recovery
+
+        self._cancel_restore()
+        if self.runner.running or self.project.results is not None:
+            return False
+        try:
+            saved = recovery.find_saved_run(self.project.name, self.work_dir)
+        except Exception:  # noqa: BLE001 - a convenience: never block the opening
+            saved = None
+        if saved is None:
+            return False
+        token = (self.project.path, self.project.name)
+        if self.runner._summarize_fn is not None or self.runner._load_fn is not None:
+            # injected readers (tests): read here, at once
+            self._finish_restore(saved, token, self._read_injected(saved))
+            return True
+        self.show_message("Chargement des résultats du dernier calcul…", 0)
+        self._restorer = recovery.ResultsRestorer(saved, self.restore_postprocess_fn)
+        self._restore_token = token
+        self._restore_timer.start()
+        return True
+
+    def _read_injected(self, saved):
+        from .worker import _default_load_regions, _default_summarize
+
+        summary = (self.runner._summarize_fn or _default_summarize)(saved.case, saved.case_dir)
+        regions = (self.runner._load_fn or _default_load_regions)(saved.case_dir) or {}
+        return SimpleNamespace(summary=summary, summary_error=None, regions=regions,
+                               regions_error=None)
+
+    def _poll_restore(self) -> None:
+        r = self._restorer
+        if r is None:
+            self._restore_timer.stop()
+            return
+        if not r.done():
+            return
+        self._restore_timer.stop()
+        self._restorer = None
+        post, err = r.result()
+        if post is None:
+            self.show_message(f"Résultats du dernier calcul illisibles : {err}")
+            return
+        self._finish_restore(r.saved, self._restore_token, post)
+
+    def _finish_restore(self, saved, token, post) -> None:
+        from . import recovery
+        from .tabs.results.history import open_store
+
+        regions = getattr(post, "regions", None)
+        errors = [e.partition("\n")[0] for e in (post.summary_error, post.regions_error) if e]
+        if (token != (self.project.path, self.project.name) or self.runner.running
+                or self.project.results is not None or post.summary is None):
+            # another project was opened, a run started, or nothing usable
+            if regions is None:
+                from ..postproc import cleanup
+
+                cleanup(post)
+            if post.summary is None:
+                self.show_message("Résultats du dernier calcul illisibles"
+                                  + (f" : {errors[0]}" if errors else ""))
+            return
+        store = open_store(self.work_dir)
+        row = recovery.find_history_record(store, saved)
+        outcome = recovery.outcome_of(saved, post.summary, regions or {}, errors,
+                                      row.id if row is not None else None,
+                                      post=None if regions is not None else post)
+        outcome.load_fields()  # the grids, read here in the GUI thread
+        dump = saved.case.model_dump(mode="json")
+        data = self.project.data if self._same_case(self.project.data, dump) else dump
+        self.project.set_results(outcome, saved.case, data)
+        if row is None and saved.interrupted:
+            msg = "Résultats récupérés : le calcul précédent a été interrompu (reprise possible)"
+        elif row is None:
+            msg = "Résultats du dernier calcul récupérés (l’application s’était arrêtée avant)"
+        else:
+            msg = "Résultats du dernier calcul rechargés"
+        self.show_message(msg)
+
+    def _cancel_restore(self) -> None:
+        r = getattr(self, "_restorer", None)
+        if r is not None:
+            r.cancel()
+            r.future.add_done_callback(lambda f: _cleanup_future(f))
+        self._restorer = None
+        if hasattr(self, "_restore_timer"):
+            self._restore_timer.stop()
 
     def new_project_from_cad(self, path: Path) -> bool:
         """A CAD file opened (Fichier > Ouvrir, command line): a new, unsaved project
@@ -649,8 +764,10 @@ class MainWindow(QMainWindow):
         finally:
             self.confirm_discard = ask
         data = self.project.data if self._same_case(self.project.data, dump) else dump
-        self.project.set_results(self._run_outcome(rec, case, fields_are_current(
-            runs or [rec], rec)), case, data)
+        self._cancel_restore()
+        outcome = self._run_outcome(rec, case, fields_are_current(runs or [rec], rec))
+        outcome.store_id = rec.id  # already in the history: no second row
+        self.project.set_results(outcome, case, data)
         self.goto_tab("results" if "results" in self.tabs else self.tab_order[-1])
         return True
 
@@ -685,8 +802,13 @@ class MainWindow(QMainWindow):
         if read_fields and case_dir is not None and case_dir.is_dir():
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                summary = (self.runner._summarize_fn or _default_summarize)(case, case_dir)
-                regions = (self.runner._load_fn or _default_load_regions)(case_dir) or {}
+                if self.runner._summarize_fn is None and self.runner._load_fn is None:
+                    from ..results import summarize_and_load
+
+                    summary, regions = summarize_and_load(case, case_dir)  # one read
+                else:
+                    summary = (self.runner._summarize_fn or _default_summarize)(case, case_dir)
+                    regions = (self.runner._load_fn or _default_load_regions)(case_dir) or {}
             except Exception:  # noqa: BLE001 - fall back on the saved numbers
                 summary, regions = None, {}
             finally:
@@ -785,11 +907,12 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.runner.stop()
+            self.runner.abort()  # also kills a post-processing child
             self.runner.wait(10000)
         elif not self.confirm_discard():
             event.ignore()
             return
+        self._cancel_restore()
         self.assistant.stop()
         for tab in self.tabs.values():
             tab.closing()

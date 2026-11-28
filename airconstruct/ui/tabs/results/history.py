@@ -32,6 +32,8 @@ def record_run(store, record) -> str | None:
     """Save a run finished in the window (project.RunRecord); returns its id."""
     out = record.outcome
     res = out.result
+    if getattr(out, "store_id", None):  # already in the history (a run opened again)
+        return out.store_id
     if store is None or out.summary is None:
         return None
     try:
